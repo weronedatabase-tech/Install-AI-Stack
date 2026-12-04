@@ -1,0 +1,6 @@
+{
+  "name": "AI Stack Installer — AMD TTM Fix",
+  "description": "Cross-platform, hardware-adaptive AI Coding Stack Manager (ai_stack_manager.py) and full README documentation for Linux, macOS, and Windows.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

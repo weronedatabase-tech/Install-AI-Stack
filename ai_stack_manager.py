@@ -1,0 +1,5168 @@
+#!/usr/bin/env python3
+"""
+Cross-Platform AI Coding Stack Manager
+Stack: OpenCode (v2 CLI / Desktop GUI) + Ollama and/or llama.cpp (llama-server)
+Features:
+  - Hardware-adaptive setup for any machine (8 GiB to 128+ GiB RAM; NVIDIA CUDA, AMD ROCm/Vulkan APU & dGPU, Apple Silicon Metal, Intel GPU, or CPU-only; x64 & ARM64)
+  - Choose Ollama, llama.cpp, or Both (zero-duplication shared GGUF storage)
+  - Cleanly switch between Ollama, llama.cpp, or Both (stops old engine, syncs models & OpenCode)
+  - Update existing components in-place (never installs duplicate copies)
+  - Detect & clean up duplicate binaries, duplicate model stores, and duplicate GGUFs
+  - Live Hugging Face / Ollama model discovery + Linux AMD dynamic TTM memory unlock (with safe 4 GiB TTM page_pool_size cap & live pool drain)
+  - Built-in OpenCode / llama-server connection diagnostics, safe-mode recovery, GGUF header validation & live inference smoke test
+  - Automatic model unloading from GPU/RAM when OpenCode exits (keeps engines listening with ~0 VRAM/RAM used) + manual unload anytime
+  - Full or selective AI stack uninstaller (engines, OpenCode CLI/GUI, configs, downloaded models & optional AMD TTM revert)
+Supports: Linux (Arch/CachyOS, Debian/Ubuntu, Fedora/RHEL, openSUSE, generic), macOS, Windows
+Requires: Python 3.8+ (standard library only)
+"""
+
+import ctypes
+import datetime
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+
+USER_AGENT = "OpenCode-Stack-Manager/3.3"
+LLAMA_PORT = 8080
+LLAMA_HOST = "127.0.0.1"
+OLLAMA_PORT = 11434
+OLLAMA_HOST = "127.0.0.1"
+OPENCODE_CONFIG_DIR = Path.home() / ".config" / "opencode"
+STATE_FILE = OPENCODE_CONFIG_DIR / ".stack_manager.json"
+LLAMA_LOG_FILE = OPENCODE_CONFIG_DIR / "llama-server.log"
+REAPER_SCRIPT_FILE = OPENCODE_CONFIG_DIR / "unload-on-exit.py"
+REAPER_LOG_FILE = OPENCODE_CONFIG_DIR / "model-reaper.log"
+DEFAULT_OLLAMA_KEEP_ALIVE = "5m"
+TTM_POOL_TARGET_GIB = 4
+TTM_POOL_TARGET_PAGES = TTM_POOL_TARGET_GIB * 1024 * 256  # 1048576 pages (4 GiB)
+
+
+# ==============================================================================
+# State & System Detection
+# ==============================================================================
+
+def load_state(default_ctx: int = 32768, default_kv: str = "q8_0") -> Dict:
+    defaults = {
+        "backend": "both",
+        "default_provider": "ollama",
+        "ui": "both",
+        "ctx_size": default_ctx,
+        "kv_type": default_kv,
+        "local_only": False,
+        "auto_unload_on_exit": True,
+        "ollama_keep_alive": DEFAULT_OLLAMA_KEEP_ALIVE,
+    }
+    if STATE_FILE.exists():
+        try:
+            loaded = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                defaults.update(loaded)
+        except Exception:
+            pass
+    return defaults
+
+
+def save_state(state: Dict) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+
+def detect_os() -> Dict[str, str]:
+    sys_name = platform.system().lower()
+    arch = platform.machine().lower()
+    if arch in ("x86_64", "amd64"):
+        arch_norm = "x64"
+    elif arch in ("aarch64", "arm64"):
+        arch_norm = "arm64"
+    else:
+        arch_norm = arch
+
+    distro = sys_name
+    distro_family = sys_name
+    if sys_name == "linux":
+        os_rel = Path("/etc/os-release")
+        if os_rel.exists():
+            txt = os_rel.read_text(errors="ignore").lower()
+            m_id = re.search(r'^id="?([^"\n]+)"?', txt, re.M)
+            m_like = re.search(r'^id_like="?([^"\n]+)"?', txt, re.M)
+            distro = m_id.group(1) if m_id else "linux"
+            like = m_like.group(1) if m_like else ""
+            combined = f"{distro} {like}"
+            if any(k in combined for k in ("arch", "cachyos", "manjaro", "endeavouros")):
+                distro_family = "arch"
+            elif any(k in combined for k in ("debian", "ubuntu", "pop", "mint", "kali")):
+                distro_family = "debian"
+            elif any(k in combined for k in ("fedora", "rhel", "centos", "rocky", "alma")):
+                distro_family = "redhat"
+            elif any(k in combined for k in ("suse", "opensuse")):
+                distro_family = "suse"
+            else:
+                distro_family = "generic"
+    return {"os": sys_name, "arch": arch_norm, "distro": distro, "family": distro_family}
+
+
+def get_ram_gb() -> float:
+    sys_name = platform.system().lower()
+    try:
+        if sys_name == "linux":
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        return round(int(line.split()[1]) / (1024 * 1024), 1)
+        elif sys_name == "darwin":
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()
+            return round(int(out) / (1024 ** 3), 1)
+        elif sys_name == "windows":
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
+            return round(stat.ullTotalPhys / (1024 ** 3), 1)
+    except Exception:
+        pass
+    return 16.0
+
+
+def get_llama_models_dir() -> Path:
+    if platform.system().lower() == "windows":
+        return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "llama-models"
+    return Path.home() / "llama-models"
+
+
+def get_free_disk_gb() -> float:
+    d = get_llama_models_dir()
+    target = d if d.exists() else Path.home()
+    return round(shutil.disk_usage(target).free / (1024 ** 3), 1)
+
+
+def detect_gpu_vendor(sys_info: Dict[str, str]) -> str:
+    """Detects primary GPU accelerator vendor (apple_silicon, nvidia, amd, intel, or cpu) without false positives from CPU PCI bridges."""
+    sys_name = sys_info["os"]
+    try:
+        if sys_name == "darwin":
+            if sys_info["arch"] == "arm64":
+                return "apple_silicon"
+            sp_out = run_capture(["system_profiler", "SPDisplaysDataType"]).lower()
+            if "amd" in sp_out or "radeon" in sp_out:
+                return "amd"
+            if "nvidia" in sp_out:
+                return "nvidia"
+            if "intel" in sp_out:
+                return "intel"
+            return "cpu"
+
+        if sys_name == "linux":
+            if shutil.which("nvidia-smi"):
+                if subprocess.run(["nvidia-smi", "-L"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    return "nvidia"
+            if shutil.which("lspci"):
+                out = subprocess.check_output(["lspci"], text=True, stderr=subprocess.DEVNULL).lower()
+                gpu_lines = [
+                    ln for ln in out.splitlines()
+                    if any(k in ln for k in ("vga compatible", "3d controller", "display controller", "processing accelerators"))
+                ]
+                gpu_text = "\n".join(gpu_lines)
+                if "nvidia" in gpu_text:
+                    return "nvidia"
+                if "amd" in gpu_text or "ati" in gpu_text or "radeon" in gpu_text:
+                    return "amd"
+                if "intel" in gpu_text:
+                    return "intel"
+            # Fallback via sysfs DRM PCI vendor IDs (works even when lspci is not installed)
+            drm_vendors = set()
+            for vfile in sorted(Path("/sys/class/drm").glob("card*/device/vendor")):
+                try:
+                    drm_vendors.add(vfile.read_text(encoding="utf-8", errors="ignore").strip().lower())
+                except Exception:
+                    pass
+            if "0x10de" in drm_vendors:
+                return "nvidia"
+            if "0x1002" in drm_vendors:
+                return "amd"
+            if "0x8086" in drm_vendors:
+                return "intel"
+
+        elif sys_name == "windows":
+            if shutil.which("nvidia-smi"):
+                if subprocess.run(["nvidia-smi", "-L"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    return "nvidia"
+            out = run_capture([
+                "powershell", "-NoProfile", "-Command",
+                "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name",
+            ]).lower()
+            if "nvidia" in out:
+                return "nvidia"
+            if "amd" in out or "radeon" in out:
+                return "amd"
+            if "intel" in out:
+                return "intel"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def detect_hardware_profile(sys_info: Dict[str, str], ram_gb: float, gpu_vendor: str) -> Dict:
+    """Builds a cross-platform hardware profile (VRAM, unified memory, ROCm presence, CPU threads, safe memory budget)."""
+    os_name = sys_info["os"]
+    cpu_threads = os.cpu_count() or 4
+    vram_gb = 0.0
+    is_unified = False
+    has_rocm = False
+
+    if gpu_vendor == "apple_silicon":
+        is_unified = True
+        vram_gb = round(ram_gb * 0.75, 1)
+    elif gpu_vendor == "nvidia":
+        out = run_capture(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"])
+        if out:
+            vals = [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
+            if vals:
+                vram_gb = round(sum(vals) / 1024.0, 1)
+    elif gpu_vendor == "amd":
+        if os_name == "linux":
+            has_rocm = bool(Path("/opt/rocm").exists() or shutil.which("rocminfo"))
+            max_vram_bytes = 0
+            for vf in sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_total")):
+                try:
+                    raw = vf.read_text(encoding="utf-8", errors="ignore").strip()
+                    if raw.isdigit():
+                        max_vram_bytes = max(max_vram_bytes, int(raw))
+                except Exception:
+                    pass
+            if max_vram_bytes > 0:
+                vram_gb = round(max_vram_bytes / (1024 ** 3), 1)
+            # AMD APUs expose small carve-out VRAM (<= 2 GiB) or unified GTT memory pool
+            if vram_gb <= 2.5 or Path("/sys/module/ttm/parameters/pages_limit").exists():
+                if vram_gb <= 4.0 and ram_gb >= 16:
+                    is_unified = True
+        elif os_name == "windows":
+            out = run_capture([
+                "powershell", "-NoProfile", "-Command",
+                "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'AMD|Radeon' } | Select-Object -ExpandProperty AdapterRAM",
+            ])
+            vals = [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
+            if vals:
+                vram_gb = round(max(vals) / (1024 ** 3), 1)
+            if vram_gb <= 2.5 and ram_gb >= 16:
+                is_unified = True
+    elif gpu_vendor == "intel":
+        if os_name == "windows":
+            out = run_capture([
+                "powershell", "-NoProfile", "-Command",
+                "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Intel' } | Select-Object -ExpandProperty AdapterRAM",
+            ])
+            vals = [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
+            if vals:
+                vram_gb = round(max(vals) / (1024 ** 3), 1)
+        if vram_gb <= 2.0:
+            is_unified = True
+
+    if gpu_vendor == "cpu":
+        effective_mem_gb = round(ram_gb * 0.75, 1)
+        gpu_label = f"cpu ({cpu_threads} threads, CPU-only)"
+    elif is_unified:
+        effective_mem_gb = round(ram_gb * 0.80, 1)
+        gpu_label = f"{gpu_vendor} (Unified ~{ram_gb} GiB RAM)"
+    elif vram_gb > 0:
+        # Discrete GPU: primary fast budget is VRAM; hybrid offload can borrow system RAM
+        effective_mem_gb = round(max(vram_gb, min(ram_gb * 0.70, vram_gb + ram_gb * 0.35)), 1)
+        gpu_label = f"{gpu_vendor} ({vram_gb} GiB VRAM)"
+    else:
+        effective_mem_gb = round(ram_gb * 0.70, 1)
+        gpu_label = gpu_vendor
+
+    return {
+        "cpu_threads": cpu_threads,
+        "vram_gb": vram_gb,
+        "is_unified": is_unified,
+        "has_rocm": has_rocm,
+        "effective_mem_gb": effective_mem_gb,
+        "gpu_label": gpu_label,
+    }
+
+
+def recommend_hardware_defaults(ram_gb: float, gpu_vendor: str, hw_profile: Optional[Dict] = None) -> Dict:
+    """Computes safe, hardware-matched default context size and KV cache quantization for any machine."""
+    hw = hw_profile or {}
+    vram_gb = float(hw.get("vram_gb", 0.0) or 0.0)
+    is_unified = bool(hw.get("is_unified", gpu_vendor == "apple_silicon"))
+
+    # Use dedicated VRAM for context sizing on discrete GPUs so KV cache fits cleanly in VRAM
+    mem_for_ctx = ram_gb if (is_unified or gpu_vendor == "cpu" or vram_gb <= 0) else vram_gb
+
+    if mem_for_ctx >= 96:
+        ctx_size = 131072
+    elif mem_for_ctx >= 60:
+        ctx_size = 131072 if is_unified else 65536
+    elif mem_for_ctx >= 30:
+        ctx_size = 65536
+    elif mem_for_ctx >= 16:
+        ctx_size = 32768
+    elif mem_for_ctx >= 10:
+        ctx_size = 16384
+    else:
+        ctx_size = 8192
+
+    offer_f16_kv = (mem_for_ctx >= 96 and ram_gb >= 110)
+    kv_type = "q8_0"
+    return {
+        "ctx_size": ctx_size,
+        "kv_type": kv_type,
+        "offer_f16_kv": offer_f16_kv,
+        "mem_for_ctx": round(mem_for_ctx, 1),
+    }
+
+
+def get_amd_ttm_target_gib(ram_gb: float) -> int:
+    """Returns the safe dynamic AMD GTT/TTM memory unlock target in GiB for the current system RAM."""
+    if ram_gb >= 118:
+        return 104
+    return max(8, int(ram_gb * 0.85))
+
+
+def run_cmd(cmd: List[str], check: bool = True) -> int:
+    print(f"  $ {' '.join(cmd)}")
+    res = subprocess.run(cmd)
+    if check and res.returncode != 0:
+        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}")
+    return res.returncode
+
+
+def run_shell(script: str, check: bool = True) -> int:
+    print(f"  $ {script}")
+    res = subprocess.run(script, shell=True)
+    if check and res.returncode != 0:
+        raise RuntimeError(f"Shell command failed ({res.returncode})")
+    return res.returncode
+
+
+def run_capture(cmd: List[str], timeout: int = 10) -> str:
+    """Runs a command silently and returns stripped stdout (or empty string on failure)."""
+    try:
+        return subprocess.check_output(
+            cmd,
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if platform.system().lower() == "windows" else 0,
+        ).strip()
+    except Exception:
+        return ""
+
+
+def prompt_yes_no(prompt: str, default: bool = True) -> bool:
+    """Consistent yes/no prompt accepting y/yes/n/no and Enter for default."""
+    suffix = " [Y/n]: " if default else " [y/N]: "
+    ans = input(f"{prompt}{suffix}").strip().lower()
+    if not ans:
+        return default
+    return ans in ("y", "yes")
+
+
+def http_get_json(url: str, timeout: int = 20):
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def http_get_text(url: str, timeout: int = 15) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def download_file_resume(url: str, dest: Path, expected_size: int = 0) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    existing = dest.stat().st_size if dest.exists() else 0
+    if expected_size and existing == expected_size:
+        print(f"  Already complete: {dest.name}")
+        return dest
+
+    headers = {"User-Agent": USER_AGENT}
+    mode = "wb"
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+        mode = "ab"
+        print(f"  Resuming {dest.name} from {existing // (1024*1024)} MB...")
+    else:
+        print(f"  Downloading {dest.name}...")
+
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        resp = urllib.request.urlopen(req, timeout=120)
+    except urllib.error.HTTPError as e:
+        if e.code == 416 and expected_size and existing >= expected_size:
+            return dest
+        if e.code == 416:
+            dest.unlink(missing_ok=True)
+            return download_file_resume(url, dest, expected_size)
+        raise
+
+    with resp, open(dest, mode) as f:
+        cl = resp.headers.get("Content-Length")
+        total = existing + int(cl) if (cl and cl.isdigit() and resp.status == 206) else (int(cl) if (cl and cl.isdigit()) else expected_size)
+        downloaded = existing if resp.status == 206 else 0
+        if resp.status == 200 and mode == "ab":
+            f.seek(0)
+            f.truncate()
+        last_print = 0.0
+        while True:
+            chunk = resp.read(1024 * 512)
+            if not chunk:
+                break
+            f.write(chunk)
+            downloaded += len(chunk)
+            now = time.time()
+            if now - last_print > 0.25:
+                if total:
+                    pct = min(100, int(downloaded * 100 / total))
+                    print(f"\r    {pct:3d}% ({downloaded / (1024**3):.2f} / {total / (1024**3):.2f} GiB)", end="", flush=True)
+                else:
+                    print(f"\r    {downloaded / (1024**2):.1f} MB", end="", flush=True)
+                last_print = now
+        print(f"\r    Done: {dest.name} ({downloaded / (1024**3):.2f} GiB)            ")
+    return dest
+
+
+# ==============================================================================
+# Duplicate & Existing Installation Detectors (All OSs)
+# ==============================================================================
+
+def find_all_executables(names: List[str], extra_paths: List[Path]) -> List[Path]:
+    found: List[Path] = []
+    seen_real = set()
+
+    def add_if_valid(p: Path):
+        try:
+            if p.exists() and p.is_file():
+                rp = str(p.resolve())
+                if rp not in seen_real:
+                    seen_real.add(rp)
+                    found.append(p)
+        except Exception:
+            pass
+
+    for n in names:
+        if platform.system().lower() == "windows":
+            try:
+                out = subprocess.check_output(["where.exe", n], text=True, stderr=subprocess.DEVNULL)
+                for line in out.splitlines():
+                    add_if_valid(Path(line.strip()))
+            except Exception:
+                pass
+        else:
+            try:
+                out = subprocess.check_output(["which", "-a", n], text=True, stderr=subprocess.DEVNULL)
+                for line in out.splitlines():
+                    add_if_valid(Path(line.strip()))
+            except Exception:
+                pass
+
+    for ep in extra_paths:
+        add_if_valid(ep)
+    return found
+
+
+def classify_install_source(path: Path, pkg_name: str, sys_info: Dict[str, str]) -> str:
+    s = str(path).lower()
+    os_name = sys_info["os"]
+    if os_name == "linux":
+        if sys_info["family"] == "arch" and str(path).startswith("/usr/bin"):
+            if subprocess.run(["pacman", "-Qo", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                return "pacman"
+        if sys_info["family"] == "debian" and str(path).startswith("/usr/bin"):
+            if subprocess.run(["dpkg", "-S", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                return "apt/dpkg"
+        if sys_info["family"] in ("redhat", "suse") and str(path).startswith("/usr/bin"):
+            if subprocess.run(["rpm", "-qf", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                return "rpm"
+        if "/home/" in s and "/.opencode/" in s:
+            return "curl-opencode"
+        if "/.local/" in s:
+            return "local-user"
+        if "node_modules" in s or "/npm" in s:
+            return "npm"
+        if str(path).startswith("/usr/local/"):
+            return "manual-or-curl (/usr/local)"
+    elif os_name == "darwin":
+        if "/homebrew/" in s or "/opt/homebrew/" in s or "/cellar/" in s:
+            return "brew"
+        if "/.opencode/" in s:
+            return "curl-opencode"
+        if "/applications/" in s:
+            return "app-bundle"
+    elif os_name == "windows":
+        if "npm" in s:
+            return "npm"
+        if "scoop" in s:
+            return "scoop"
+        if "program files" in s or "programs\\ollama" in s:
+            return "winget-or-installer"
+        if "appdata\\local" in s:
+            return "localappdata"
+    return f"other ({path})"
+
+
+def detect_component_installs(sys_info: Dict[str, str]) -> Dict[str, List[Dict]]:
+    os_name = sys_info["os"]
+    la_env = os.environ.get("LOCALAPPDATA", "")
+    pf_env = os.environ.get("ProgramFiles", "")
+    la = Path(la_env) if la_env else None
+    pf = Path(pf_env) if pf_env else None
+
+    # 1. OpenCode CLI
+    opencode_extras: List[Path] = [
+        Path.home() / ".opencode" / "bin" / ("opencode.exe" if os_name == "windows" else "opencode"),
+    ]
+    if os_name == "linux":
+        opencode_extras += [
+            Path.home() / ".local" / "bin" / "opencode",
+            Path("/usr/local/bin/opencode"),
+        ]
+    elif os_name == "darwin":
+        opencode_extras += [
+            Path("/opt/homebrew/bin/opencode"),
+            Path("/usr/local/bin/opencode"),
+        ]
+    elif os_name == "windows" and la:
+        opencode_extras.append(la / "OpenCode" / "bin" / "opencode.exe")
+
+    cli_names = ["opencode", "opencode.cmd"] if os_name == "windows" else ["opencode"]
+    cli_paths = find_all_executables(cli_names, opencode_extras)
+    cli_list = [{"path": p, "source": classify_install_source(p, "opencode", sys_info)} for p in cli_paths]
+
+    # 2. OpenCode Desktop GUI
+    gui_list: List[Dict] = []
+    seen_gui = set()
+
+    def _add_gui(p: Path, src: str) -> None:
+        key = str(p.resolve()) if p.exists() else str(p)
+        if key not in seen_gui:
+            seen_gui.add(key)
+            gui_list.append({"path": p, "source": src})
+
+    if os_name == "linux":
+        for p in (Path("/usr/bin/opencode-desktop"), Path("/usr/bin/OpenCode")):
+            if p.exists():
+                _add_gui(p, classify_install_source(p, "opencode-desktop", sys_info))
+        for p, src in [
+            (Path.home() / ".local" / "bin" / "opencode-desktop.AppImage", "appimage"),
+            (Path("/opt/OpenCode/opencode-desktop"), "opt-pkg"),
+        ]:
+            if p.exists():
+                _add_gui(p, src)
+        if shutil.which("flatpak"):
+            out = subprocess.run(["flatpak", "list", "--app", "--columns=application"], text=True, capture_output=True).stdout
+            for line in out.splitlines():
+                app_id = line.strip()
+                if app_id and "opencode" in app_id.lower():
+                    _add_gui(Path(f"flatpak:{app_id}"), "flatpak")
+    elif os_name == "darwin":
+        for p in (Path("/Applications/OpenCode.app"), Path("/Applications/OpenCode Desktop.app"), Path.home() / "Applications" / "OpenCode.app"):
+            if p.exists():
+                _add_gui(p, "brew-cask-or-dmg")
+    elif os_name == "windows":
+        win_gui_candidates: List[Path] = []
+        if la:
+            win_gui_candidates += [la / "OpenCode" / "OpenCode.exe", la / "Programs" / "OpenCode" / "OpenCode.exe"]
+        if pf:
+            win_gui_candidates.append(pf / "OpenCode" / "OpenCode.exe")
+        for p in win_gui_candidates:
+            if p.exists():
+                _add_gui(p, "windows-gui")
+
+    # 3. Ollama
+    ollama_extras: List[Path] = []
+    if os_name == "linux":
+        ollama_extras += [Path("/usr/bin/ollama"), Path("/usr/local/bin/ollama")]
+    elif os_name == "darwin":
+        ollama_extras += [
+            Path("/opt/homebrew/bin/ollama"),
+            Path("/usr/local/bin/ollama"),
+            Path("/Applications/Ollama.app/Contents/Resources/ollama"),
+        ]
+    elif os_name == "windows":
+        if la:
+            ollama_extras.append(la / "Programs" / "Ollama" / "ollama.exe")
+        if pf:
+            ollama_extras.append(pf / "Ollama" / "ollama.exe")
+    ollama_paths = find_all_executables(["ollama"], ollama_extras)
+    ollama_list = [{"path": p, "source": classify_install_source(p, "ollama", sys_info)} for p in ollama_paths]
+    if os_name == "darwin" and Path("/Applications/Ollama.app").exists() and not any("Ollama.app" in str(x["path"]) for x in ollama_list):
+        ollama_list.append({"path": Path("/Applications/Ollama.app"), "source": "app-bundle"})
+
+    # 4. llama.cpp (llama-server)
+    llama_extras: List[Path] = []
+    if os_name == "linux":
+        llama_extras += [
+            Path("/usr/bin/llama-server"),
+            Path("/usr/local/bin/llama-server"),
+            Path.home() / ".local" / "bin" / "llama-server",
+            Path.home() / ".local" / "opt" / "llama.cpp" / "llama-server",
+        ]
+    elif os_name == "darwin":
+        llama_extras += [
+            Path("/opt/homebrew/bin/llama-server"),
+            Path("/usr/local/bin/llama-server"),
+            Path.home() / ".local" / "bin" / "llama-server",
+            Path.home() / ".local" / "opt" / "llama.cpp" / "llama-server",
+        ]
+    elif os_name == "windows" and la:
+        llama_extras.append(la / "llama.cpp" / "llama-server.exe")
+    llama_paths = find_all_executables(["llama-server"], llama_extras)
+    llama_list = [{"path": p, "source": classify_install_source(p, "llama-cpp", sys_info)} for p in llama_paths]
+
+    return {
+        "opencode_cli": cli_list,
+        "opencode_desktop": gui_list,
+        "ollama": ollama_list,
+        "llamacpp": llama_list,
+    }
+
+
+def _is_safe_remove_path(p: Path) -> bool:
+    """Prevents catastrophic deletions of root, /usr, /etc, or home directory."""
+    try:
+        rp = p.resolve() if p.exists() else p
+    except Exception:
+        rp = p
+    forbidden = {
+        Path("/"),
+        Path("/usr"),
+        Path("/usr/bin"),
+        Path("/usr/local"),
+        Path("/usr/local/bin"),
+        Path("/var"),
+        Path("/var/lib"),
+        Path("/etc"),
+        Path("/opt"),
+        Path("/Applications"),
+        Path.home().resolve(),
+        Path.home(),
+    }
+    if rp in forbidden or len(rp.parts) < 2:
+        return False
+    return True
+
+
+def _safe_remove_path(p: Path, require_sudo_if_needed: bool = True) -> bool:
+    """Safely removes a file, symlink, or directory (using sudo on Unix if PermissionError)."""
+    if not p.exists() and not p.is_symlink():
+        return True
+    if not _is_safe_remove_path(p):
+        print(f"  [SAFETY] Refusing to remove protected path: {p}")
+        return False
+    try:
+        if p.is_symlink() or p.is_file():
+            p.unlink(missing_ok=True)
+        elif p.is_dir():
+            shutil.rmtree(p)
+        return True
+    except PermissionError:
+        if require_sudo_if_needed and platform.system().lower() != "windows":
+            return run_cmd(["sudo", "rm", "-rf", str(p)], check=False) == 0
+        print(f"  [WARNING] Permission denied removing {p}")
+        return False
+    except Exception as e:
+        print(f"  [WARNING] Could not remove {p}: {e}")
+        return False
+
+
+def remove_component_installation(comp_name: str, item: Dict, sys_info: Dict[str, str]) -> bool:
+    """
+    Consistently removes a single installation of a component across package managers and OSes.
+    Used by both duplicate cleanup (Option 4) and full/selective uninstall (Option 9).
+    """
+    p: Path = item["path"]
+    src = item["source"]
+    os_name = sys_info["os"]
+    print(f"  Removing {comp_name}: {p} [{src}]...")
+
+    try:
+        if src == "pacman":
+            pkgs: List[str] = []
+            out = subprocess.run(["pacman", "-Qoq", str(p)], text=True, capture_output=True)
+            if out.returncode == 0 and out.stdout.strip():
+                pkgs.extend(out.stdout.strip().splitlines())
+            if comp_name == "ollama":
+                for extra in ("ollama-vulkan", "ollama-cuda", "ollama-rocm", "ollama"):
+                    if extra not in pkgs and subprocess.run(["pacman", "-Qq", extra], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                        pkgs.append(extra)
+            elif comp_name == "llamacpp":
+                for extra in ("llama-cpp", "llama.cpp"):
+                    if extra not in pkgs and subprocess.run(["pacman", "-Qq", extra], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                        pkgs.append(extra)
+            if not pkgs:
+                fallback = {"llamacpp": "llama-cpp", "ollama": "ollama", "opencode_cli": "opencode", "opencode_desktop": "opencode-desktop"}.get(comp_name, comp_name)
+                pkgs = [fallback]
+            rc = run_cmd(["sudo", "pacman", "-Rns", "--noconfirm"] + pkgs, check=False)
+            if rc != 0:
+                run_cmd(["sudo", "pacman", "-R", "--noconfirm"] + pkgs, check=False)
+            if comp_name == "llamacpp":
+                for ggml_pkg in ("ggml-hip", "ggml-vulkan", "ggml-cuda", "ggml-sycl", "ggml-blas"):
+                    if subprocess.run(["pacman", "-Qq", ggml_pkg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                        run_cmd(["sudo", "pacman", "-Rns", "--noconfirm", ggml_pkg], check=False)
+            return True
+
+        if src == "apt/dpkg":
+            out = subprocess.run(["dpkg", "-S", str(p)], text=True, capture_output=True)
+            pkg = out.stdout.split(":", 1)[0].strip() if (out.returncode == 0 and ":" in out.stdout) else ""
+            if pkg:
+                if run_cmd(["sudo", "apt-get", "purge", "-y", pkg], check=False) != 0:
+                    run_cmd(["sudo", "dpkg", "-r", pkg], check=False)
+                return True
+
+        if src == "rpm":
+            out = subprocess.run(["rpm", "-qf", "--qf", "%{NAME}\n", str(p)], text=True, capture_output=True)
+            pkg = out.stdout.strip().splitlines()[0] if (out.returncode == 0 and out.stdout.strip()) else ""
+            if pkg:
+                pm = "dnf" if shutil.which("dnf") else ("zypper" if shutil.which("zypper") else "")
+                if pm == "dnf":
+                    run_cmd(["sudo", "dnf", "remove", "-y", pkg], check=False)
+                elif pm == "zypper":
+                    run_cmd(["sudo", "zypper", "remove", "-y", pkg], check=False)
+                else:
+                    run_cmd(["sudo", "rpm", "-e", pkg], check=False)
+                return True
+
+        if src == "npm":
+            run_cmd(["npm", "uninstall", "-g", "@opencode/cli", "opencode-ai"], check=False)
+            return True
+
+        if src == "brew":
+            if comp_name == "llamacpp":
+                run_cmd(["brew", "uninstall", "llama.cpp"], check=False)
+            elif comp_name == "ollama":
+                run_cmd(["brew", "uninstall", "--cask", "ollama"], check=False)
+                run_cmd(["brew", "uninstall", "ollama"], check=False)
+            elif comp_name == "opencode_cli":
+                run_cmd(["brew", "uninstall", "anomalyco/tap/opencode-v2"], check=False)
+                run_cmd(["brew", "uninstall", "opencode"], check=False)
+            elif comp_name == "opencode_desktop":
+                run_cmd(["brew", "uninstall", "--cask", "opencode-desktop"], check=False)
+            return True
+
+        if src == "brew-cask-or-dmg":
+            if shutil.which("brew") and comp_name == "opencode_desktop":
+                run_cmd(["brew", "uninstall", "--cask", "opencode-desktop"], check=False)
+            if p.exists():
+                _safe_remove_path(p)
+            return True
+
+        if src == "flatpak":
+            app_id = str(p).split("flatpak:", 1)[1] if str(p).startswith("flatpak:") else "io.opencode.Desktop"
+            run_cmd(["flatpak", "uninstall", "-y", app_id], check=False)
+            return True
+
+        if src == "scoop":
+            pkg = {"ollama": "ollama", "llamacpp": "llama.cpp", "opencode_cli": "opencode"}.get(comp_name, comp_name)
+            run_cmd(["scoop", "uninstall", pkg], check=False)
+            return True
+
+        if src == "winget-or-installer" and os_name == "windows":
+            winget_ids = {
+                "ollama": "Ollama.Ollama",
+                "llamacpp": "ggml.llamacpp",
+            }
+            if comp_name in winget_ids and shutil.which("winget"):
+                run_cmd(["winget", "uninstall", "--id", winget_ids[comp_name], "-e", "--silent"], check=False)
+            if p.exists():
+                _safe_remove_path(p.parent if p.parent.name.lower() in ("ollama", "llama.cpp", "opencode") else p, require_sudo_if_needed=False)
+            return True
+
+        if src == "curl-opencode":
+            oc_home = Path.home() / ".opencode"
+            if oc_home.exists():
+                _safe_remove_path(oc_home)
+            if p.exists() or p.is_symlink():
+                _safe_remove_path(p)
+            return True
+
+        if src == "appimage":
+            _safe_remove_path(p)
+            desktop_entry = Path.home() / ".local" / "share" / "applications" / "opencode-desktop.desktop"
+            if desktop_entry.exists():
+                _safe_remove_path(desktop_entry)
+            return True
+
+        if src == "opt-pkg" and os_name == "linux":
+            target = p.parent if p.parent.name.lower() == "opencode" else p
+            _safe_remove_path(target)
+            return True
+
+        if src == "app-bundle" and os_name == "darwin":
+            bundle = next((anc for anc in [p] + list(p.parents) if anc.name.endswith(".app")), p)
+            _safe_remove_path(bundle)
+            return True
+
+        if str(p).startswith("/usr/local/") and os_name != "windows":
+            _safe_remove_path(p)
+            if comp_name == "ollama" and Path("/usr/local/lib/ollama").exists():
+                _safe_remove_path(Path("/usr/local/lib/ollama"))
+            return True
+
+        # Fallback: direct user-local / Windows AppData removal
+        if p.exists() or p.is_symlink():
+            if os_name == "windows" and p.parent.name.lower() in ("llama.cpp", "opencode", "ollama"):
+                _safe_remove_path(p.parent, require_sudo_if_needed=False)
+            else:
+                _safe_remove_path(p)
+        if comp_name == "llamacpp" and src == "local-user":
+            _safe_remove_path(Path.home() / ".local" / "opt" / "llama.cpp")
+            for tool in ("llama-server", "llama-cli"):
+                tp = Path.home() / ".local" / "bin" / tool
+                if tp.exists() or tp.is_symlink():
+                    _safe_remove_path(tp)
+        return True
+    except Exception as e:
+        print(f"    Warning removing {p}: {e}")
+        return False
+
+
+def cleanup_duplicate_component(name: str, installs: List[Dict], sys_info: Dict[str, str]) -> None:
+    if len(installs) <= 1:
+        return
+    print(f"\n  [DUPLICATES DETECTED] Multiple installations of {name}:")
+    for idx, item in enumerate(installs, 1):
+        print(f"    {idx}) {item['path']}  [{item['source']}]")
+    ans = input(f"  Keep ONE and clean up duplicates for {name}? Enter number to KEEP (or Enter to skip): ").strip()
+    if not ans.isdigit() or not (1 <= int(ans) <= len(installs)):
+        return
+    keep_idx = int(ans) - 1
+
+    for idx, item in enumerate(installs):
+        if idx == keep_idx:
+            continue
+        remove_component_installation(name, item, sys_info)
+
+
+def get_tool_version(cmd: str, installs: Optional[List[Dict]] = None) -> str:
+    path = None
+    if installs:
+        path = str(installs[0]["path"])
+    else:
+        path = shutil.which(cmd)
+    if not path or not Path(path).exists():
+        return "Not installed"
+    try:
+        env = dict(os.environ)
+        if cmd == "llama-server":
+            lib_dir = _find_bundled_llama_lib_dir(path)
+            if lib_dir:
+                env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+        out = subprocess.check_output([path, "--version"], text=True, stderr=subprocess.STDOUT, timeout=5, env=env).strip()
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        return lines[0][:60] if lines else "Installed"
+    except Exception:
+        return "Installed"
+
+
+# ==============================================================================
+# Ollama & llama-server Install / Update / Lifecycle
+# ==============================================================================
+
+def ollama_api_up() -> bool:
+    try:
+        http_get_json(f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/tags", timeout=2)
+        return True
+    except Exception:
+        return False
+
+
+def llama_server_up() -> bool:
+    try:
+        http_get_json(f"http://{LLAMA_HOST}:{LLAMA_PORT}/v1/models", timeout=2)
+        return True
+    except Exception:
+        return False
+
+
+def ensure_ollama_running(sys_info: Dict[str, str]) -> bool:
+    if ollama_api_up():
+        return True
+    os_name = sys_info["os"]
+    if os_name == "linux":
+        started = False
+        if shutil.which("systemctl"):
+            rc = run_cmd(["sudo", "systemctl", "enable", "--now", "ollama"], check=False)
+            started = (rc == 0)
+        if not started and shutil.which("ollama"):
+            subprocess.Popen(["ollama", "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif os_name == "darwin":
+        if Path("/Applications/Ollama.app").exists():
+            run_cmd(["open", "-a", "Ollama"], check=False)
+        elif shutil.which("ollama"):
+            subprocess.Popen(["ollama", "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif os_name == "windows" and shutil.which("ollama"):
+        subprocess.Popen(["ollama", "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+    for _ in range(15):
+        if ollama_api_up():
+            return True
+        time.sleep(1)
+    return False
+
+
+def get_configured_ollama_keep_alive(sys_info: Dict[str, str]) -> Optional[str]:
+    """Reads the configured OLLAMA_KEEP_ALIVE override if present on the current OS."""
+    os_name = sys_info["os"]
+    if os_name == "linux":
+        override = Path("/etc/systemd/system/ollama.service.d/override.conf")
+        if override.exists():
+            try:
+                txt = override.read_text(encoding="utf-8", errors="ignore")
+                m = re.search(r'OLLAMA_KEEP_ALIVE=([^"\s]+)', txt)
+                if m:
+                    return m.group(1)
+            except Exception:
+                pass
+    elif os_name == "darwin":
+        val = run_capture(["launchctl", "getenv", "OLLAMA_KEEP_ALIVE"])
+        if val:
+            return val
+    elif os_name == "windows":
+        val = os.environ.get("OLLAMA_KEEP_ALIVE")
+        if val:
+            return val
+    return None
+
+
+def configure_ollama_env(
+    sys_info: Dict[str, str],
+    gpu_vendor: str,
+    ctx_size: int = 131072,
+    kv_type: str = "q8_0",
+    keep_alive: str = DEFAULT_OLLAMA_KEEP_ALIVE,
+) -> None:
+    print(f"\n==> Configuring Ollama ({ctx_size} ctx, Flash Attention, {kv_type} KV, keep_alive={keep_alive})...")
+    env_vars = {
+        "OLLAMA_CONTEXT_LENGTH": str(ctx_size),
+        "OLLAMA_FLASH_ATTENTION": "1",
+        "OLLAMA_KV_CACHE_TYPE": kv_type,
+        "OLLAMA_KEEP_ALIVE": str(keep_alive),
+        "OLLAMA_MAX_LOADED_MODELS": "1",
+    }
+    if gpu_vendor == "amd":
+        env_vars["OLLAMA_VULKAN"] = "1"
+        env_vars["OLLAMA_IGPU_ENABLE"] = "1"
+
+    os_name = sys_info["os"]
+    if os_name == "linux" and shutil.which("systemctl"):
+        # UMask=0022 ensures newly pulled Ollama blobs are readable by user-level llama-server
+        lines = ["[Service]", "UMask=0022"] + [f'Environment="{k}={v}"' for k, v in env_vars.items()]
+        content = "\n".join(lines) + "\n"
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".conf") as tf:
+            tf.write(content)
+            tmp = tf.name
+        try:
+            run_cmd(["sudo", "mkdir", "-p", "/etc/systemd/system/ollama.service.d"])
+            run_cmd(["sudo", "cp", tmp, "/etc/systemd/system/ollama.service.d/override.conf"])
+            run_cmd(["sudo", "systemctl", "daemon-reload"])
+            run_cmd(["sudo", "systemctl", "enable", "--now", "ollama"])
+            run_cmd(["sudo", "systemctl", "restart", "ollama"])
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    elif os_name == "darwin":
+        for k, v in env_vars.items():
+            run_cmd(["launchctl", "setenv", k, v], check=False)
+    elif os_name == "windows":
+        for k, v in env_vars.items():
+            run_cmd(["setx", k, v], check=False)
+
+
+def install_or_update_ollama(
+    sys_info: Dict[str, str],
+    gpu_vendor: str,
+    existing: List[Dict],
+    ctx_size: int = 131072,
+    kv_type: str = "q8_0",
+    keep_alive: str = DEFAULT_OLLAMA_KEEP_ALIVE,
+) -> None:
+    is_update = len(existing) > 0
+    print(f"\n==> {'Updating existing' if is_update else 'Installing'} Ollama...")
+
+    if len(existing) > 1:
+        cleanup_duplicate_component("ollama", existing, sys_info)
+        existing = detect_component_installs(sys_info)["ollama"]
+
+    os_name = sys_info["os"]
+    family = sys_info["family"]
+    src = existing[0]["source"] if existing else ""
+
+    if os_name == "linux":
+        if src == "pacman" or (not existing and family == "arch"):
+            pkgs = ["ollama"]
+            if gpu_vendor == "amd":
+                pkgs += ["ollama-vulkan", "vulkan-radeon", "vulkan-tools"]
+            elif gpu_vendor == "nvidia":
+                pkgs += ["ollama-cuda"]
+            run_cmd(["sudo", "pacman", "-Syu" if is_update else "-S", "--needed"] + pkgs)
+        else:
+            run_shell("curl -fsSL https://ollama.com/install.sh | sh")
+        configure_ollama_env(sys_info, gpu_vendor, ctx_size=ctx_size, kv_type=kv_type, keep_alive=keep_alive)
+
+    elif os_name == "darwin":
+        if src == "brew" or (not existing and shutil.which("brew")):
+            if is_update:
+                run_cmd(["brew", "upgrade", "--cask", "ollama"], check=False)
+                run_cmd(["brew", "upgrade", "ollama"], check=False)
+            elif run_cmd(["brew", "install", "--cask", "ollama"], check=False) != 0:
+                run_cmd(["brew", "install", "ollama"])
+        else:
+            tmp_zip = Path(tempfile.gettempdir()) / "Ollama-darwin.zip"
+            download_file_resume("https://ollama.com/download/Ollama-darwin.zip", tmp_zip)
+            if Path("/Applications/Ollama.app").exists():
+                shutil.rmtree("/Applications/Ollama.app", ignore_errors=True)
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                zf.extractall("/Applications")
+        configure_ollama_env(sys_info, gpu_vendor, ctx_size=ctx_size, kv_type=kv_type, keep_alive=keep_alive)
+
+    elif os_name == "windows":
+        if shutil.which("winget"):
+            verb = "upgrade" if is_update else "install"
+            rc = run_cmd(["winget", verb, "--id", "Ollama.Ollama", "-e", "--silent"], check=False)
+            if rc != 0 and not is_update:
+                tmp_exe = Path(tempfile.gettempdir()) / "OllamaSetup.exe"
+                download_file_resume("https://ollama.com/download/OllamaSetup.exe", tmp_exe)
+                run_cmd([str(tmp_exe), "/VERYSILENT", "/NORESTART"])
+        else:
+            tmp_exe = Path(tempfile.gettempdir()) / "OllamaSetup.exe"
+            download_file_resume("https://ollama.com/download/OllamaSetup.exe", tmp_exe)
+            run_cmd([str(tmp_exe), "/VERYSILENT", "/NORESTART"])
+        configure_ollama_env(sys_info, gpu_vendor, ctx_size=ctx_size, kv_type=kv_type, keep_alive=keep_alive)
+
+
+def fetch_latest_llamacpp_release_with_assets() -> Dict:
+    rels = http_get_json("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10")
+    for rel in rels:
+        if rel.get("assets"):
+            return rel
+    raise RuntimeError("No ggml-org/llama.cpp release assets found.")
+
+
+def add_windows_user_path(bin_dir: Path) -> None:
+    ps = (
+        f"$p = [Environment]::GetEnvironmentVariable('Path', 'User'); "
+        f"if ($p -notlike '*{bin_dir}*') {{ "
+        f"[Environment]::SetEnvironmentVariable('Path', \"$p;{bin_dir}\", 'User') }}"
+    )
+    run_cmd(["powershell", "-NoProfile", "-Command", ps], check=False)
+
+
+def install_or_update_llamacpp(
+    sys_info: Dict[str, str],
+    gpu_vendor: str,
+    existing: List[Dict],
+    hw_profile: Optional[Dict] = None,
+) -> None:
+    is_update = len(existing) > 0
+    print(f"\n==> {'Updating existing' if is_update else 'Installing'} llama.cpp (llama-server)...")
+
+    if len(existing) > 1:
+        cleanup_duplicate_component("llamacpp", existing, sys_info)
+        existing = detect_component_installs(sys_info)["llamacpp"]
+
+    os_name = sys_info["os"]
+    family = sys_info["family"]
+    arch = sys_info["arch"]
+    src = existing[0]["source"] if existing else ""
+    hw = hw_profile if hw_profile is not None else detect_hardware_profile(sys_info, get_ram_gb(), gpu_vendor)
+
+    if os_name == "linux" and (src == "pacman" or (not existing and family == "arch")):
+        backend_pkg = "ggml-blas"
+        if gpu_vendor == "amd":
+            has_hip = subprocess.run(["pacman", "-Qi", "ggml-hip"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+            has_vk = subprocess.run(["pacman", "-Qi", "ggml-vulkan"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+            if has_hip:
+                backend_pkg = "ggml-hip"
+            elif has_vk:
+                backend_pkg = "ggml-vulkan"
+            else:
+                ram_hint = get_ram_gb()
+                t_gib = get_amd_ttm_target_gib(ram_hint)
+                print("\n  Select AMD GPU backend for llama-server on Arch/CachyOS:")
+                print(f"    1) ROCm (ggml-hip)     — Recommended for high-memory workloads (up to {t_gib} GiB GTT)")
+                print("    2) Vulkan (ggml-vulkan) — Lighter install, works out of the box on all AMD GPUs/APUs")
+                b_ch = input("  Choose [1/2] (default 1): ").strip() or "1"
+                backend_pkg = "ggml-hip" if b_ch == "1" else "ggml-vulkan"
+        elif gpu_vendor == "nvidia":
+            backend_pkg = "ggml-cuda"
+        elif gpu_vendor == "intel":
+            if subprocess.run(["pacman", "-Si", "ggml-sycl"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                backend_pkg = "ggml-sycl"
+            elif subprocess.run(["pacman", "-Si", "ggml-vulkan"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                backend_pkg = "ggml-vulkan"
+
+        pkgs = ["llama-cpp", backend_pkg]
+        if gpu_vendor == "amd" and backend_pkg == "ggml-vulkan":
+            pkgs.append("vulkan-radeon")
+        elif gpu_vendor == "intel" and backend_pkg == "ggml-vulkan":
+            pkgs.append("vulkan-intel")
+        run_cmd(["sudo", "pacman", "-Syu" if is_update else "-S", "--needed"] + pkgs)
+        return
+
+    if os_name == "darwin" and (src == "brew" or (not existing and shutil.which("brew"))):
+        run_cmd(["brew", "upgrade" if is_update else "install", "llama.cpp"], check=False)
+        return
+
+    if os_name == "windows" and (src in ("winget-or-installer", "") and shutil.which("winget")):
+        verb = "upgrade" if is_update else "install"
+        if run_cmd(["winget", verb, "--id", "ggml.llamacpp", "-e", "--silent"], check=False) == 0:
+            return
+
+    # Universal prebuilt binary install/update in-place (matched to OS, CPU arch, and GPU backend)
+    rel = fetch_latest_llamacpp_release_with_assets()
+    assets = rel.get("assets", [])
+
+    def pick_asset(kws_list: List[List[str]], exclude: Optional[List[str]] = None) -> Optional[Dict]:
+        ex = exclude or []
+        for kws in kws_list:
+            for a in assets:
+                n = a["name"].lower()
+                if "cudart" in n or n.endswith(".sha256"):
+                    continue
+                if any(bad in n for bad in ex):
+                    continue
+                if all(k in n for k in kws):
+                    return a
+        return None
+
+    asset = None
+    if os_name == "linux":
+        if arch == "arm64":
+            if gpu_vendor == "cpu":
+                asset = pick_asset([["ubuntu", "arm64"]], exclude=["vulkan", "cuda", "rocm", "sycl"]) or pick_asset([["ubuntu", "arm64"]])
+            else:
+                asset = pick_asset([["ubuntu", "vulkan", "arm64"], ["ubuntu", "arm64"]])
+        elif gpu_vendor == "nvidia":
+            asset = pick_asset([["ubuntu", "cuda", "13", "x64"], ["ubuntu", "cuda", "12", "x64"], ["ubuntu", "vulkan", "x64"]])
+        elif gpu_vendor == "amd":
+            if hw.get("has_rocm"):
+                asset = pick_asset([["ubuntu", "rocm", "x64"], ["ubuntu", "vulkan", "x64"]])
+            else:
+                asset = pick_asset([["ubuntu", "vulkan", "x64"], ["ubuntu", "rocm", "x64"]])
+        elif gpu_vendor == "intel":
+            asset = pick_asset([["ubuntu", "vulkan", "x64"], ["ubuntu", "sycl", "x64"], ["ubuntu", "x64"]])
+        else:
+            # CPU-only Linux: prefer clean CPU build (no GPU driver dependency)
+            asset = pick_asset([["ubuntu", "x64"]], exclude=["cuda", "rocm", "vulkan", "sycl"]) or pick_asset([["ubuntu", "vulkan", "x64"], ["ubuntu", "x64"]])
+    elif os_name == "darwin":
+        asset = pick_asset([["macos", "arm64"]] if arch == "arm64" else [["macos", "x64"]])
+    elif os_name == "windows":
+        if gpu_vendor == "nvidia":
+            asset = pick_asset([["win", "cuda", "13", arch], ["win", "cuda", "12", arch], ["win", "vulkan", arch]])
+        elif gpu_vendor == "amd":
+            asset = pick_asset([["win", "vulkan", arch], ["win", "rocm", arch]])
+        elif gpu_vendor == "intel":
+            asset = pick_asset([["win", "vulkan", arch], ["win", "sycl", arch]])
+        else:
+            asset = pick_asset([["win", "cpu", arch], ["win", "vulkan", arch]])
+        if not asset:
+            asset = pick_asset([["win", "vulkan", arch], ["win", "cpu", arch]])
+
+    if not asset:
+        raise RuntimeError(f"No matching prebuilt llama.cpp release asset found for {os_name}/{arch}/{gpu_vendor}.")
+
+    tmp_pkg = Path(tempfile.gettempdir()) / asset["name"]
+    download_file_resume(asset["browser_download_url"], tmp_pkg, asset.get("size", 0))
+
+    if os_name == "windows":
+        target = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "llama.cpp"
+        target.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(tmp_pkg, "r") as zf:
+            zf.extractall(target)
+        add_windows_user_path(target)
+    else:
+        opt_dir = Path.home() / ".local" / "opt" / "llama.cpp"
+        if opt_dir.exists():
+            shutil.rmtree(opt_dir)
+        opt_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tmp_pkg, "r:*") as tf:
+            tf.extractall(opt_dir)
+        bin_dir = Path.home() / ".local" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        for tool in ("llama-server", "llama-cli"):
+            for exe in opt_dir.rglob(tool):
+                if exe.is_file():
+                    exe.chmod(0o755)
+                    link = bin_dir / tool
+                    link.unlink(missing_ok=True)
+                    link.symlink_to(exe)
+                    break
+
+
+def _find_bundled_llama_lib_dir(llama_bin: str) -> Optional[str]:
+    try:
+        resolved_dir = Path(llama_bin).resolve().parent
+        if any(resolved_dir.glob("libllama*.so*")) or any(resolved_dir.glob("libggml*.so*")):
+            return str(resolved_dir)
+    except Exception:
+        pass
+    return None
+
+
+def _probe_llama_server_flags(llama_bin: str) -> Dict[str, object]:
+    """Probes `llama-server --help` so incompatible CLI flags never cause silent startup crashes."""
+    flags: Dict[str, object] = {
+        "has_models_dir": True,
+        "has_models_max": True,
+        "flash_attn_mode": "on",
+        "has_cache_type": True,
+        "has_jinja": True,
+        "has_no_mmproj_offload": False,
+        "has_ngl": True,
+    }
+    try:
+        env = dict(os.environ)
+        lib_dir = _find_bundled_llama_lib_dir(llama_bin)
+        if lib_dir:
+            env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+        out = subprocess.check_output(
+            [llama_bin, "--help"],
+            text=True,
+            stderr=subprocess.STDOUT,
+            timeout=8,
+            env=env,
+        )
+        flags["has_models_dir"] = "--models-dir" in out
+        flags["has_models_max"] = "--models-max" in out
+        if re.search(r'--flash-attn\s+[\[\{<]?on\b', out):
+            flags["flash_attn_mode"] = "on"
+        elif "--flash-attn" in out:
+            flags["flash_attn_mode"] = "bare"
+        else:
+            flags["flash_attn_mode"] = "none"
+        flags["has_cache_type"] = ("--cache-type-k" in out and "--cache-type-v" in out)
+        flags["has_jinja"] = "--jinja" in out
+        flags["has_no_mmproj_offload"] = "--no-mmproj-offload" in out
+        flags["has_ngl"] = ("-ngl" in out or "--n-gpu-layers" in out)
+    except Exception:
+        pass
+    return flags
+
+
+def _build_llama_server_args(
+    llama_bin: str,
+    mdir: Path,
+    ctx_size: int = 131072,
+    kv_type: str = "q8_0",
+    gpu_vendor: str = "",
+    safe_mode: bool = False,
+) -> Tuple[List[str], Optional[str]]:
+    flags = _probe_llama_server_flags(llama_bin)
+    eff_ctx = min(ctx_size, 32768) if safe_mode else ctx_size
+    eff_kv = "q8_0" if safe_mode else kv_type
+
+    args: List[str] = [
+        llama_bin,
+        "--host", LLAMA_HOST,
+        "--port", str(LLAMA_PORT),
+    ]
+
+    if flags["has_models_dir"]:
+        args += ["--models-dir", str(mdir)]
+        if flags["has_models_max"]:
+            args += ["--models-max", "1"]
+    else:
+        # Fallback for older llama-server builds without router mode
+        first_model: Optional[Path] = None
+        first_mmproj: Optional[Path] = None
+        for f in sorted(mdir.rglob("*.gguf")):
+            if "mmproj" not in f.name.lower() and f.exists():
+                first_model = f
+                for p in f.parent.glob("*mmproj*.gguf"):
+                    if p.exists():
+                        first_mmproj = p
+                        break
+                break
+        if first_model:
+            print("  Note: Installed llama-server does not support --models-dir router mode; launching single model.")
+            print("        Update llama.cpp via Option 2 -> 5 for multi-model router mode.")
+            args += ["-m", str(first_model)]
+            if first_mmproj:
+                args += ["--mmproj", str(first_mmproj)]
+
+    args += ["--ctx-size", str(eff_ctx)]
+    if gpu_vendor != "cpu":
+        if flags["flash_attn_mode"] == "on":
+            args += ["--flash-attn", "on"]
+        elif flags["flash_attn_mode"] == "bare":
+            args += ["--flash-attn"]
+
+    if flags["has_cache_type"]:
+        args += ["--cache-type-k", eff_kv, "--cache-type-v", eff_kv]
+    if flags["has_ngl"]:
+        args += ["-ngl", "0" if gpu_vendor == "cpu" else "99"]
+    if flags["has_jinja"]:
+        args += ["--jinja"]
+    # Prevents AMD ROCm/HIP MUL_MAT crashes on multimodal models (e.g., devstral-small-2, gemma4)
+    if (gpu_vendor == "amd" or (safe_mode and gpu_vendor != "cpu")) and flags["has_no_mmproj_offload"]:
+        args += ["--no-mmproj-offload"]
+
+    return args, _find_bundled_llama_lib_dir(llama_bin)
+
+
+def _verify_llama_models_readable(mdir: Path) -> Tuple[int, List[str]]:
+    """Checks GGUF files/symlinks in llama-models and repairs Ollama blob read permissions if needed."""
+    issues: List[str] = []
+    if not mdir.exists():
+        return 0, [f"Models directory {mdir} does not exist"]
+
+    unreadable_found = False
+    for gguf in sorted(mdir.rglob("*.gguf")):
+        if gguf.is_symlink() and not gguf.exists():
+            issues.append(f"Broken symlink: {gguf}")
+        elif not os.access(gguf, os.R_OK):
+            unreadable_found = True
+            issues.append(f"Unreadable GGUF (permission denied): {gguf}")
+
+    if unreadable_found and platform.system().lower() == "linux":
+        for st in find_ollama_model_stores():
+            ensure_linux_ollama_store_readable(st)
+        # Re-check after permission fix
+        issues = []
+        for gguf in sorted(mdir.rglob("*.gguf")):
+            if gguf.is_symlink() and not gguf.exists():
+                issues.append(f"Broken symlink: {gguf}")
+            elif not os.access(gguf, os.R_OK):
+                issues.append(f"Unreadable GGUF (permission denied): {gguf}")
+
+    readable_models = [
+        f for f in mdir.rglob("*.gguf")
+        if "mmproj" not in f.name.lower() and f.exists() and os.access(f, os.R_OK)
+    ]
+    return len(readable_models), issues
+
+
+def _print_llama_server_recent_logs(sys_info: Dict[str, str], lines: int = 25) -> str:
+    os_name = sys_info["os"]
+    if os_name == "linux" and shutil.which("journalctl"):
+        print(f"\n  --- Last {lines} lines of `journalctl --user -u llama-server` ---")
+        out = subprocess.run(
+            ["journalctl", "--user", "-u", "llama-server", "-n", str(lines), "--no-pager"],
+            text=True,
+            capture_output=True,
+        )
+        if out.stdout.strip():
+            text = out.stdout.rstrip()
+            print(text)
+            return text
+    if LLAMA_LOG_FILE.exists():
+        tail = LLAMA_LOG_FILE.read_text(errors="ignore").splitlines()[-lines:]
+        if tail:
+            text = "\n".join(tail)
+            print(f"\n  --- Last {len(tail)} lines of {LLAMA_LOG_FILE} ---")
+            print(text)
+            return text
+    return ""
+
+
+def _check_port_in_use(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex((host, port)) == 0
+
+
+def configure_and_start_llama_server(
+    sys_info: Dict[str, str],
+    existing: List[Dict],
+    ctx_size: int = 131072,
+    kv_type: str = "q8_0",
+    gpu_vendor: str = "",
+    safe_mode: bool = False,
+) -> bool:
+    llama_bin = str(existing[0]["path"]) if existing else shutil.which("llama-server")
+    if not llama_bin:
+        fb = Path.home() / ".local" / "bin" / "llama-server"
+        llama_bin = str(fb) if fb.exists() else None
+    if not llama_bin:
+        print("  llama-server binary not found yet. Install llama.cpp via Option 1 or Option 2 first.")
+        return False
+
+    mdir = get_llama_models_dir()
+    mdir.mkdir(parents=True, exist_ok=True)
+    model_count, model_issues = _verify_llama_models_readable(mdir)
+    for iss in model_issues:
+        print(f"  [WARNING] {iss}")
+    if model_count == 0:
+        print(f"  Note: No readable .gguf models found in {mdir} yet (router mode will start empty until models are linked).")
+
+    args, ld_lib_dir = _build_llama_server_args(
+        llama_bin=llama_bin,
+        mdir=mdir,
+        ctx_size=ctx_size,
+        kv_type=kv_type,
+        gpu_vendor=gpu_vendor,
+        safe_mode=safe_mode,
+    )
+
+    os_name = sys_info["os"]
+    log_file = LLAMA_LOG_FILE
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    started_via_systemd = False
+    if os_name == "linux" and shutil.which("systemctl"):
+        unit_dir = Path.home() / ".config" / "systemd" / "user"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        unit_path = unit_dir / "llama-server.service"
+        exec_line = " ".join(f'"{a}"' if " " in a else a for a in args)
+        env_line = f'Environment="LD_LIBRARY_PATH={ld_lib_dir}"\n' if ld_lib_dir else ""
+        unit_path.write_text(
+            "[Unit]\n"
+            "Description=llama-server (llama.cpp Router Mode for OpenCode)\n"
+            "After=network-online.target\n"
+            "StartLimitIntervalSec=0\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"WorkingDirectory={mdir}\n"
+            f"{env_line}"
+            f"ExecStart={exec_line}\n"
+            "Restart=on-failure\n"
+            "RestartSec=3\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n",
+            encoding="utf-8",
+        )
+        rc_reload = run_cmd(["systemctl", "--user", "daemon-reload"], check=False)
+        if rc_reload == 0:
+            run_cmd(["systemctl", "--user", "reset-failed", "llama-server"], check=False)
+            run_cmd(["systemctl", "--user", "enable", "llama-server"], check=False)
+            rc_start = run_cmd(["systemctl", "--user", "restart", "llama-server"], check=False)
+            started_via_systemd = (rc_start == 0)
+
+    if os_name == "linux" and not started_via_systemd:
+        print("  Note: systemd --user unavailable; starting llama-server directly in background...")
+        run_cmd(["pkill", "-x", "llama-server"], check=False)
+        time.sleep(0.5)
+        env = dict(os.environ)
+        if ld_lib_dir:
+            env["LD_LIBRARY_PATH"] = f"{ld_lib_dir}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+        with open(log_file, "wb") as lf:
+            subprocess.Popen(args, stdout=lf, stderr=lf, cwd=str(mdir), env=env, start_new_session=True)
+    elif os_name == "darwin":
+        plist_dir = Path.home() / "Library" / "LaunchAgents"
+        plist_dir.mkdir(parents=True, exist_ok=True)
+        plist_path = plist_dir / "com.opencode.llama-server.plist"
+        arr = "\n".join(f"        <string>{a}</string>" for a in args)
+        plist_path.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>\n'
+            '    <key>Label</key><string>com.opencode.llama-server</string>\n'
+            f'    <key>ProgramArguments</key><array>\n{arr}\n    </array>\n'
+            '    <key>RunAtLoad</key><true/>\n    <key>KeepAlive</key><true/>\n'
+            '</dict></plist>\n',
+            encoding="utf-8",
+        )
+        run_cmd(["launchctl", "unload", str(plist_path)], check=False)
+        run_cmd(["launchctl", "load", "-w", str(plist_path)])
+    elif os_name == "windows":
+        ps_script = mdir / "start-llama-server.ps1"
+        arg_str = ", ".join(f'"{a}"' for a in args[1:])
+        ps_script.write_text(f'Start-Process -FilePath "{llama_bin}" -ArgumentList @({arg_str}) -WindowStyle Hidden\n', encoding="utf-8")
+        subprocess.run(["taskkill", "/F", "/IM", "llama-server.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+    elif os_name != "linux":
+        with open(log_file, "wb") as lf:
+            subprocess.Popen(args, stdout=lf, stderr=lf, cwd=str(mdir))
+
+    for _ in range(30):
+        if llama_server_up():
+            return True
+        time.sleep(0.5)
+
+    print(f"\n  [ERROR] llama-server did not answer on http://{LLAMA_HOST}:{LLAMA_PORT}/v1/models.")
+    if _check_port_in_use(LLAMA_HOST, LLAMA_PORT):
+        print(f"  Port {LLAMA_PORT} IS open, but did not return valid llama-server JSON (another app may be using port {LLAMA_PORT}).")
+    _print_llama_server_recent_logs(sys_info, lines=25)
+
+    if not safe_mode:
+        if prompt_yes_no("\n  Retry starting llama-server in Safe Mode (32k ctx, q8_0 KV, --no-mmproj-offload)?", default=True):
+            return configure_and_start_llama_server(
+                sys_info=sys_info,
+                existing=existing,
+                ctx_size=32768,
+                kv_type="q8_0",
+                gpu_vendor=gpu_vendor,
+                safe_mode=True,
+            )
+    return False
+
+
+def test_chat_endpoint_inference(
+    base_url: str,
+    model_id: str,
+    api_key: str = "no-key",
+    timeout: int = 90,
+) -> Tuple[bool, str]:
+    """Runs a tiny OpenAI-compatible chat completion smoke test against a local inference server."""
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    payload = json.dumps({
+        "model": model_id,
+        "messages": [{"role": "user", "content": "Reply with only the number: 3*5="}],
+        "max_tokens": 16,
+        "temperature": 0,
+    }).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choices = body.get("choices") or []
+            content = ""
+            if choices and isinstance(choices[0], dict):
+                msg = choices[0].get("message") or {}
+                content = (msg.get("content") or msg.get("reasoning_content") or "").strip()
+            return True, content[:80] if content else "(empty response, HTTP 200 OK)"
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        return False, f"HTTP {e.code}: {err_body or e.reason}"
+    except Exception as e:
+        return False, str(e)
+
+
+def test_llama_server_inference(model_id: str, timeout: int = 90) -> Tuple[bool, str]:
+    """Runs a tiny chat completion smoke test against llama-server to verify model loading & inference."""
+    return test_chat_endpoint_inference(
+        f"http://{LLAMA_HOST}:{LLAMA_PORT}/v1",
+        model_id,
+        api_key="no-key",
+        timeout=timeout,
+    )
+
+
+def test_ollama_inference(model_id: str, timeout: int = 90) -> Tuple[bool, str]:
+    """Runs a tiny chat completion smoke test against Ollama's OpenAI-compatible /v1 endpoint."""
+    return test_chat_endpoint_inference(
+        f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/v1",
+        model_id,
+        api_key="ollama",
+        timeout=timeout,
+    )
+
+
+def diagnose_and_repair_connection(
+    sys_info: Dict[str, str],
+    gpu_vendor: str,
+    installs: Dict[str, List[Dict]],
+    state: Dict,
+) -> None:
+    """Diagnoses and fixes OpenCode ECONNREFUSED / GGUF mismatch / llama-server / Ollama issues."""
+    backend = state.get("backend", "both")
+    ctx_size = state.get("ctx_size", 131072)
+    kv_type = state.get("kv_type", "q8_0")
+    local_only = state.get("local_only", False)
+    default_provider = state.get("default_provider", "ollama")
+
+    print("\n" + "=" * 78)
+    print("  OpenCode & Engine Connection Diagnostics / Auto-Repair")
+    print("=" * 78)
+
+    cfg_path = OPENCODE_CONFIG_DIR / "opencode.json"
+    cfg_provider = None
+    cfg_model = None
+    if cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            m = cfg.get("model")
+            if isinstance(m, dict):
+                cfg_provider = m.get("providerID")
+                cfg_model = m.get("model")
+            elif isinstance(m, str) and "/" in m:
+                cfg_provider, cfg_model = m.split("/", 1)
+            print(f"  OpenCode config : {cfg_path}")
+            print(f"  Configured model: {cfg_provider}/{cfg_model}" if cfg_provider else "  Configured model: (not set)")
+            provs = cfg.get("providers") or cfg.get("provider") or {}
+            if isinstance(provs, dict):
+                for pid, pdata in provs.items():
+                    if isinstance(pdata, dict):
+                        url = (pdata.get("settings") or pdata.get("options") or {}).get("baseURL", "(default)")
+                        print(f"    Provider '{pid:<10}': {url}")
+        except Exception as e:
+            print(f"  [WARNING] Could not parse {cfg_path}: {e}")
+    else:
+        print(f"  [WARNING] {cfg_path} does not exist yet.")
+
+    ol_up = ollama_api_up()
+    lc_up = llama_server_up()
+    print(f"\n  Live Endpoints  : Ollama {'UP' if ol_up else 'DOWN'} (:{OLLAMA_PORT}) | llama-server {'UP' if lc_up else 'DOWN'} (:{LLAMA_PORT})")
+
+    needs_llama = (backend in ("llamacpp", "both") or cfg_provider == "llama.cpp")
+    needs_ollama = (backend in ("ollama", "both") or cfg_provider == "ollama")
+
+    if needs_ollama and not ol_up and installs["ollama"]:
+        print("\n==> Ollama is DOWN — starting Ollama service...")
+        ol_up = ensure_ollama_running(sys_info)
+        print(f"  Ollama status: {'UP' if ol_up else 'STILL DOWN'}")
+
+    sync_res: Dict[str, List[str]] = {"linked": [], "skipped_incompatible": [], "removed_incompatible": []}
+    if needs_llama:
+        if not installs["llamacpp"]:
+            print("\n  [ISSUE] OpenCode is configured for llama.cpp, but llama-server is not installed.")
+            if ol_up:
+                if prompt_yes_no("  Switch OpenCode to Ollama instead?", default=True):
+                    state["backend"] = "ollama"
+                    state["default_provider"] = "ollama"
+                    save_state(state)
+                    sync_opencode_v2_config(backend="ollama", ctx_limit=ctx_size, local_only=local_only, default_provider="ollama")
+            return
+
+        if not lc_up:
+            print("\n  [ISSUE] llama-server is DOWN on :8080 — this is why OpenCode reports ECONNREFUSED.")
+            _print_llama_server_recent_logs(sys_info, lines=15)
+            print("\n==> Validating shared GGUFs, checking permissions, and starting hardened llama-server...")
+            sync_res = sync_shared_models_between_engines("both" if installs["ollama"] else "llamacpp")
+            lc_up = configure_and_start_llama_server(
+                sys_info,
+                installs["llamacpp"],
+                ctx_size=ctx_size,
+                kv_type=kv_type,
+                gpu_vendor=gpu_vendor,
+            )
+        else:
+            print("\n  llama-server is listening on :8080.")
+            # Verify readable symlinks & audit GGUF compatibility (removes Ollama monolithic multimodal symlinks)
+            sync_res = sync_shared_models_between_engines("both" if installs["ollama"] else "llamacpp")
+            if sync_res["removed_incompatible"] or sync_res["linked"]:
+                print("\n==> Restarting llama-server so /v1/models reflects the updated compatible GGUF list...")
+                lc_up = configure_and_start_llama_server(
+                    sys_info,
+                    installs["llamacpp"],
+                    ctx_size=ctx_size,
+                    kv_type=kv_type,
+                    gpu_vendor=gpu_vendor,
+                )
+
+    removed_set = set(sync_res["removed_incompatible"])
+    target_default_provider = cfg_provider if cfg_provider in ("ollama", "llama.cpp") else default_provider
+    cfg_model_removed = bool(cfg_provider == "llama.cpp" and cfg_model and cfg_model in removed_set)
+
+    if cfg_model_removed:
+        print(f"\n  [ROOT CAUSE FIXED] '{cfg_model}' was an Ollama monolithic multimodal GGUF")
+        print("  (embedded vision/audio tensors inside a single blob -> causes llama.cpp")
+        print("  `done_getting_tensors: wrong number of tensors` HTTP 500 errors).")
+        print("  Its incompatible symlink was removed from llama-models (your Ollama weights are untouched).")
+        print("  Tip: To run this model in llama.cpp too, download its split Hugging Face GGUF via Option 3 -> 2.")
+        if installs["ollama"]:
+            if not ol_up:
+                ol_up = ensure_ollama_running(sys_info)
+            if ol_up:
+                print("  Switching OpenCode default provider to Ollama so this model works immediately.")
+                target_default_provider = "ollama"
+                state["default_provider"] = "ollama"
+                if backend == "llamacpp":
+                    backend = "both"
+                    state["backend"] = "both"
+                save_state(state)
+
+    # Resync opencode.json with LIVE model IDs from running servers
+    eff_backend = backend
+    if target_default_provider == "llama.cpp" and eff_backend == "ollama" and lc_up:
+        eff_backend = "both"
+    elif target_default_provider == "ollama" and eff_backend == "llamacpp" and ol_up:
+        eff_backend = "both"
+
+    active_provider, active_model = sync_opencode_v2_config(
+        backend=eff_backend,
+        ctx_limit=ctx_size,
+        local_only=local_only,
+        default_provider=target_default_provider,
+    )
+
+    if active_provider == "ollama" and ol_up:
+        ol_models = get_installed_ollama_models()
+        print(f"\n  Live Ollama models ({len(ol_models)}): {', '.join(ol_models[:8]) or '(none)'}")
+        if ol_models:
+            test_ol_model = active_model if (active_model in ol_models) else ol_models[0]
+            if prompt_yes_no(f"\n  Run live inference smoke test on Ollama '{test_ol_model}'?", default=True):
+                print(f"  Loading & testing '{test_ol_model}' on http://{OLLAMA_HOST}:{OLLAMA_PORT}/v1 (first load can take 15-45s)...")
+                ok_ol, detail_ol = test_ollama_inference(test_ol_model)
+                if ok_ol:
+                    print(f"  [PASS] Ollama model responded cleanly: {detail_ol!r}")
+                else:
+                    print(f"  [FAIL] Ollama inference failed: {detail_ol}")
+
+    if needs_llama and lc_up:
+        live_models = get_installed_llamacpp_models()
+        print(f"\n  Live llama-server models ({len(live_models)}): {', '.join(live_models[:8]) or '(none)'}")
+        if not live_models and sync_res["skipped_incompatible"]:
+            print("  All currently installed Ollama models use Ollama's monolithic multimodal GGUF format (Ollama-only).")
+            print("  Use Ollama in OpenCode now, or download a standard split Hugging Face GGUF via Option 3 -> 2 for llama.cpp.")
+        elif live_models:
+            test_model = active_model if (active_provider == "llama.cpp" and active_model in live_models) else (cfg_model if (cfg_model in live_models) else live_models[0])
+            if prompt_yes_no(f"\n  Run live inference smoke test on llama.cpp '{test_model}' (catches loader/ROCm crashes)?", default=True):
+                print(f"  Loading & testing '{test_model}' on http://{LLAMA_HOST}:{LLAMA_PORT}/v1 (first load can take 15-45s)...")
+                ok, detail = test_llama_server_inference(test_model)
+                if ok:
+                    print(f"  [PASS] Model responded cleanly: {detail!r}")
+                else:
+                    print(f"  [FAIL] Inference failed: {detail}")
+                    logs = _print_llama_server_recent_logs(sys_info, lines=25)
+                    diag_text = f"{detail}\n{logs}".lower()
+                    is_tensor_mismatch = "wrong number of tensors" in diag_text
+                    is_unknown_arch = "unknown model architecture" in diag_text
+
+                    if is_tensor_mismatch:
+                        print("\n  [DIAGNOSIS] `wrong number of tensors`: This GGUF has extra embedded tensors")
+                        print("  (typically an Ollama monolithic multimodal blob) or is corrupted/incompatible with llama.cpp.")
+                        print("  Safe Mode will NOT fix a tensor-count mismatch; use Ollama or a split Hugging Face GGUF.")
+                    elif is_unknown_arch:
+                        print("\n  [DIAGNOSIS] `unknown model architecture`: Your installed llama-server build is too old")
+                        print("  for this model architecture. Update llama.cpp in-place to add support.")
+                    else:
+                        print("\n  Common causes on AMD Linux: multimodal mmproj offload crash or 131k f16 KV cache OOM.")
+
+                    print("    1) Restart llama-server in Safe Mode (32k ctx, q8_0 KV, --no-mmproj-offload) & re-test")
+                    if installs["ollama"]:
+                        print("    2) Switch OpenCode default provider to Ollama & smoke-test")
+                    print("    3) Update llama.cpp (llama-server) in-place & restart")
+                    print(f"    4) Remove failing model link '{test_model}' from llama-models & restart llama-server")
+                    print("    0) Skip")
+                    default_rec = "2" if (is_tensor_mismatch and installs["ollama"]) else ("3" if is_unknown_arch else "1")
+                    r_ch = input(f"  Choose recovery [0-4] (default {default_rec}): ").strip() or default_rec
+
+                    if r_ch == "1":
+                        state["ctx_size"] = 32768
+                        state["kv_type"] = "q8_0"
+                        save_state(state)
+                        if configure_and_start_llama_server(
+                            sys_info,
+                            installs["llamacpp"],
+                            ctx_size=32768,
+                            kv_type="q8_0",
+                            gpu_vendor=gpu_vendor,
+                            safe_mode=True,
+                        ):
+                            sync_opencode_v2_config(
+                                backend=eff_backend,
+                                ctx_limit=32768,
+                                local_only=local_only,
+                                default_provider="llama.cpp",
+                            )
+                            ok2, detail2 = test_llama_server_inference(test_model)
+                            print(f"  Safe Mode test: {'PASS -> ' + repr(detail2) if ok2 else 'FAIL -> ' + detail2}")
+                    elif r_ch == "2" and installs["ollama"]:
+                        ensure_ollama_running(sys_info)
+                        state["default_provider"] = "ollama"
+                        if eff_backend == "llamacpp":
+                            eff_backend = "both"
+                            state["backend"] = "both"
+                        save_state(state)
+                        sync_opencode_v2_config(
+                            backend=eff_backend,
+                            ctx_limit=ctx_size,
+                            local_only=local_only,
+                            default_provider="ollama",
+                        )
+                        ol_models2 = get_installed_ollama_models()
+                        if ol_models2:
+                            ok_ol2, detail_ol2 = test_ollama_inference(ol_models2[0])
+                            print(f"  Ollama smoke test ({ol_models2[0]}): {'PASS -> ' + repr(detail_ol2) if ok_ol2 else 'FAIL -> ' + detail_ol2}")
+                    elif r_ch == "3":
+                        install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"])
+                        refreshed_lc = detect_component_installs(sys_info)["llamacpp"]
+                        if configure_and_start_llama_server(
+                            sys_info,
+                            refreshed_lc,
+                            ctx_size=ctx_size,
+                            kv_type=kv_type,
+                            gpu_vendor=gpu_vendor,
+                        ):
+                            ok3, detail3 = test_llama_server_inference(test_model)
+                            print(f"  Updated llama-server test: {'PASS -> ' + repr(detail3) if ok3 else 'FAIL -> ' + detail3}")
+                    elif r_ch == "4":
+                        mdir = get_llama_models_dir()
+                        bad_dir = mdir / test_model
+                        removed_any = False
+                        if bad_dir.is_dir():
+                            for gf in list(bad_dir.glob("*.gguf")):
+                                if gf.is_symlink():
+                                    gf.unlink(missing_ok=True)
+                                    removed_any = True
+                            if not any(bad_dir.iterdir()):
+                                bad_dir.rmdir()
+                            elif not removed_any:
+                                print(f"  Note: '{bad_dir}' contains standalone files (not symlinks); leaving files on disk so nothing is lost.")
+                        if removed_any:
+                            print(f"  Removed symlinked model '{test_model}' from {mdir} (Ollama blob untouched).")
+                            configure_and_start_llama_server(
+                                sys_info,
+                                installs["llamacpp"],
+                                ctx_size=ctx_size,
+                                kv_type=kv_type,
+                                gpu_vendor=gpu_vendor,
+                            )
+                            sync_opencode_v2_config(
+                                backend=eff_backend,
+                                ctx_limit=ctx_size,
+                                local_only=local_only,
+                                default_provider="ollama" if installs["ollama"] else "llama.cpp",
+                            )
+    elif needs_llama and not lc_up:
+        print("\n  [STILL DOWN] llama-server failed to stay up on :8080.")
+        if installs["ollama"] and prompt_yes_no("  Switch OpenCode to Ollama so you can use your models right away?", default=True):
+            ensure_ollama_running(sys_info)
+            state["backend"] = "ollama"
+            state["default_provider"] = "ollama"
+            save_state(state)
+            sync_opencode_v2_config(backend="ollama", ctx_limit=ctx_size, local_only=local_only, default_provider="ollama")
+
+    # Check auto-unload exit watcher & Ollama idle keep-alive so memory doesn't stay stuck after exiting OpenCode
+    if state.get("auto_unload_on_exit", True) and not opencode_reaper_running(sys_info):
+        print("\n==> Enabling OpenCode exit auto-unload watcher (releases GPU/RAM when OpenCode closes)...")
+        install_and_start_opencode_reaper(sys_info)
+
+    if installs["ollama"]:
+        cur_ka = get_configured_ollama_keep_alive(sys_info)
+        target_ka = state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE)
+        if cur_ka and cur_ka != target_ka and cur_ka in ("15m", "30m", "60m", "1h", "-1"):
+            print(f"\n  [NOTE] Ollama OLLAMA_KEEP_ALIVE is set to '{cur_ka}' (holds models in memory after idle).")
+            if prompt_yes_no(f"  Update Ollama keep-alive to '{target_ka}' (auto-unload watcher handles immediate exit unload)?", default=True):
+                configure_ollama_env(sys_info, gpu_vendor, ctx_size=ctx_size, kv_type=kv_type, keep_alive=target_ka)
+
+    loaded_ol = get_loaded_ollama_models() if ollama_api_up() else []
+    loaded_lc = get_loaded_llamacpp_models() if llama_server_up() else []
+    if loaded_ol or loaded_lc:
+        ol_names = [m.get("name", "") for m in loaded_ol if m.get("name")]
+        summary_parts = []
+        if ol_names:
+            summary_parts.append(f"Ollama: {', '.join(ol_names)}")
+        if loaded_lc:
+            summary_parts.append(f"llama-server: {', '.join(loaded_lc)}")
+        print(f"\n  Currently loaded in memory: {' | '.join(summary_parts)}")
+        if prompt_yes_no("  Unload loaded model(s) from GPU/RAM now (keeps engines running)?", default=True):
+            unload_all_loaded_models(sys_info, gpu_vendor, installs, state)
+
+    print("\n  Tip: If an OpenCode terminal tab was already open, restart `opencode` (or run `/models`) to pick up changes.")
+
+
+def stop_llama_server(sys_info: Dict[str, str]) -> None:
+    os_name = sys_info["os"]
+    if os_name == "linux":
+        if shutil.which("systemctl"):
+            run_cmd(["systemctl", "--user", "disable", "--now", "llama-server"], check=False)
+        if llama_server_up():
+            run_cmd(["pkill", "-x", "llama-server"], check=False)
+    elif os_name == "darwin":
+        plist = Path.home() / "Library" / "LaunchAgents" / "com.opencode.llama-server.plist"
+        if plist.exists():
+            run_cmd(["launchctl", "unload", str(plist)], check=False)
+        if llama_server_up():
+            run_cmd(["pkill", "-x", "llama-server"], check=False)
+    elif os_name == "windows":
+        subprocess.run(["taskkill", "/F", "/IM", "llama-server.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    for _ in range(10):
+        if not llama_server_up():
+            break
+        time.sleep(0.5)
+
+
+def stop_ollama(sys_info: Dict[str, str]) -> None:
+    os_name = sys_info["os"]
+    if os_name == "linux":
+        if shutil.which("systemctl"):
+            run_cmd(["sudo", "systemctl", "disable", "--now", "ollama.socket"], check=False)
+            run_cmd(["sudo", "systemctl", "disable", "--now", "ollama"], check=False)
+        if ollama_api_up():
+            run_cmd(["pkill", "-x", "ollama"], check=False)
+    elif os_name == "darwin":
+        run_cmd(["pkill", "-x", "Ollama"], check=False)
+        run_cmd(["pkill", "-x", "ollama"], check=False)
+    elif os_name == "windows":
+        subprocess.run(["taskkill", "/F", "/IM", "ollama.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["taskkill", "/F", "/IM", "ollama app.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    for _ in range(10):
+        if not ollama_api_up():
+            break
+        time.sleep(0.5)
+
+
+# ==============================================================================
+# Model Memory Management & Auto-Unload on OpenCode Exit
+# ==============================================================================
+
+def _http_post_json(url: str, payload: Dict, timeout: int = 10) -> Tuple[bool, str]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"User-Agent": USER_AGENT, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read().decode("utf-8", errors="ignore")
+            return (200 <= r.status < 300), body
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            body = str(e)
+        return False, f"HTTP {e.code}: {body[:200]}"
+    except Exception as e:
+        return False, str(e)
+
+
+def get_loaded_ollama_models() -> List[Dict]:
+    """Returns currently loaded models from Ollama /api/ps (empty list if idle or down)."""
+    if not ollama_api_up():
+        return []
+    try:
+        data = http_get_json(f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/ps", timeout=3)
+        models = data.get("models") or []
+        return [m for m in models if isinstance(m, dict) and (m.get("name") or m.get("model"))]
+    except Exception:
+        return []
+
+
+def get_loaded_llamacpp_models() -> List[str]:
+    """Returns model IDs currently loaded in llama-server router mode (empty list if idle or down)."""
+    if not llama_server_up():
+        return []
+    try:
+        data = http_get_json(f"http://{LLAMA_HOST}:{LLAMA_PORT}/models", timeout=3)
+        loaded: List[str] = []
+        for entry in data.get("data") or []:
+            if not isinstance(entry, dict):
+                continue
+            mid = entry.get("id")
+            if not mid:
+                continue
+            status = entry.get("status")
+            st_val = status.get("value") if isinstance(status, dict) else (status if isinstance(status, str) else "")
+            if str(st_val).lower() in ("loaded", "loading"):
+                loaded.append(str(mid))
+        return loaded
+    except Exception:
+        return []
+
+
+def _get_llama_server_total_rss_mib() -> float:
+    """Returns combined RSS (MiB) of all llama-server processes on Linux (0.0 on other OSes)."""
+    if platform.system().lower() != "linux":
+        return 0.0
+    total_kb = 0
+    proc_root = Path("/proc")
+    if not proc_root.exists():
+        return 0.0
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+            if comm != "llama-server":
+                continue
+            status_txt = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r"^VmRSS:\s+(\d+)\s+kB", status_txt, re.MULTILINE)
+            if m:
+                total_kb += int(m.group(1))
+        except Exception:
+            pass
+    return total_kb / 1024.0
+
+
+def unload_ollama_models() -> List[str]:
+    """Immediately unloads every model currently resident in Ollama VRAM/RAM."""
+    loaded = get_loaded_ollama_models()
+    if not loaded:
+        return []
+    unloaded: List[str] = []
+    for entry in loaded:
+        name = str(entry.get("name") or entry.get("model") or "").strip()
+        if not name:
+            continue
+        ok, _ = _http_post_json(
+            f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/generate",
+            {"model": name, "prompt": "", "keep_alive": 0},
+            timeout=15,
+        )
+        if not ok:
+            ok, _ = _http_post_json(
+                f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/chat",
+                {"model": name, "messages": [], "keep_alive": 0},
+                timeout=15,
+            )
+        if not ok:
+            ok, _ = _http_post_json(
+                f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/embed",
+                {"model": name, "input": "", "keep_alive": 0},
+                timeout=15,
+            )
+        if not ok and shutil.which("ollama"):
+            ok = (run_cmd(["ollama", "stop", name], check=False) == 0)
+        if ok:
+            unloaded.append(name)
+    return unloaded
+
+
+def unload_llamacpp_models(
+    sys_info: Dict[str, str],
+    gpu_vendor: str,
+    installs: Dict[str, List[Dict]],
+    state: Dict,
+) -> List[str]:
+    """Unloads loaded models from llama-server router mode (or restarts llama-server cleanly if fallback needed)."""
+    if not llama_server_up():
+        return []
+    loaded = get_loaded_llamacpp_models()
+    unloaded: List[str] = []
+    need_restart_fallback = False
+
+    for mid in loaded:
+        ok, _ = _http_post_json(
+            f"http://{LLAMA_HOST}:{LLAMA_PORT}/models/unload",
+            {"model": mid},
+            timeout=20,
+        )
+        if ok:
+            unloaded.append(mid)
+        else:
+            need_restart_fallback = True
+
+    # Wait briefly and verify memory actually released; if older build / single-model mode still holds >512 MiB, restart cleanly
+    if loaded:
+        time.sleep(1.0)
+        still_loaded = get_loaded_llamacpp_models()
+        if still_loaded:
+            need_restart_fallback = True
+    elif _get_llama_server_total_rss_mib() > 512.0:
+        need_restart_fallback = True
+
+    if need_restart_fallback:
+        print("  llama-server still holds model memory — restarting service cleanly to release GPU/RAM...")
+        if installs.get("llamacpp"):
+            configure_and_start_llama_server(
+                sys_info,
+                installs["llamacpp"],
+                ctx_size=state.get("ctx_size", 131072),
+                kv_type=state.get("kv_type", "q8_0"),
+                gpu_vendor=gpu_vendor,
+            )
+        elif sys_info["os"] == "linux" and shutil.which("systemctl"):
+            run_cmd(["systemctl", "--user", "restart", "llama-server"], check=False)
+        for mid in loaded:
+            if mid not in unloaded:
+                unloaded.append(mid)
+        if not unloaded:
+            unloaded.append("(llama-server worker reset)")
+
+    return unloaded
+
+
+def unload_all_loaded_models(
+    sys_info: Dict[str, str],
+    gpu_vendor: str,
+    installs: Dict[str, List[Dict]],
+    state: Dict,
+) -> None:
+    """Unloads all models currently loaded in Ollama and llama-server while keeping both services listening."""
+    print("\n==> Unloading all loaded models from GPU/RAM (engines stay listening)...")
+    ol_freed = unload_ollama_models()
+    lc_freed = unload_llamacpp_models(sys_info, gpu_vendor, installs, state)
+
+    if ol_freed:
+        print(f"  Ollama unloaded      : {', '.join(ol_freed)}")
+    else:
+        print("  Ollama               : no models were loaded.")
+
+    if lc_freed:
+        print(f"  llama-server unloaded: {', '.join(lc_freed)}")
+    else:
+        print("  llama-server         : no models were loaded.")
+
+    if sys_info["os"] == "linux" and shutil.which("free"):
+        print("  Current RAM usage:")
+        run_cmd(["free", "-h"], check=False)
+
+
+def _build_reaper_script_source() -> str:
+    """Generates the standalone stdlib-only OpenCode exit watcher script written to ~/.config/opencode/unload-on-exit.py."""
+    return f'''#!/usr/bin/env python3
+"""
+OpenCode Model Auto-Unload Watcher
+Monitors interactive OpenCode sessions (CLI & Desktop GUI) and immediately unloads
+all loaded Ollama and llama-server models when the last interactive session exits.
+Both engine daemons stay running with ~0 VRAM/RAM so the next OpenCode launch works seamlessly.
+"""
+
+import csv
+import datetime
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Dict, List, Set
+
+LLAMA_HOST = {LLAMA_HOST!r}
+LLAMA_PORT = {LLAMA_PORT!r}
+OLLAMA_HOST = {OLLAMA_HOST!r}
+OLLAMA_PORT = {OLLAMA_PORT!r}
+POLL_SECONDS = 2.0
+GRACE_SECONDS = 3.0
+LOG_FILE = Path({str(REAPER_LOG_FILE)!r})
+SELF_PID = os.getpid()
+OS_NAME = platform.system().lower()
+
+
+def _log(msg: str) -> None:
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{{ts}}] {{msg}}\\n"
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 512 * 1024:
+            tail = LOG_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()[-100:]
+            LOG_FILE.write_text("\\n".join(tail) + "\\n", encoding="utf-8")
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
+
+
+def _is_interactive_opencode_argv(argv: List[str], comm: str = "") -> bool:
+    """Returns True for interactive OpenCode CLI/Desktop processes, excluding serve daemons & this watcher."""
+    if not argv and not comm:
+        return False
+    joined_low = " ".join(argv).lower()
+    if (
+        "unload-on-exit.py" in joined_low
+        or "opencode-model-reaper" in joined_low
+        or "full_ai_stack_installer" in joined_low
+        or "ai_stack_manager.py" in joined_low
+    ):
+        return False
+    if "llama-server" in joined_low or "com.opencode.llama-server" in joined_low:
+        return False
+
+    exe_raw = argv[0] if argv else comm
+    exe_base = os.path.basename(exe_raw.replace("\\\\", "/")).lower()
+    comm_low = comm.lower().strip()
+    args_rest = [a.lower() for a in argv[1:]]
+
+    # Ignore persistent headless OpenCode background daemons (e.g. `opencode serve --service`)
+    def _is_headless_daemon(rest: List[str]) -> bool:
+        if "--service" in rest:
+            return True
+        skip_next = False
+        flags_with_val = ("--port", "-p", "--hostname", "--host", "--log-level", "--config", "-c", "--model", "-m")
+        for tok in rest:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in flags_with_val:
+                skip_next = True
+                continue
+            if tok.startswith("-"):
+                continue
+            return tok in ("serve", "web", "acp", "mcp")
+        return False
+
+    direct_names = (
+        "opencode",
+        "opencode.exe",
+        "opencode-cli",
+        "opencode-cli.exe",
+        "opencode-desktop",
+        "opencode-desktop.exe",
+    )
+    if exe_base in direct_names or comm_low in direct_names:
+        return not _is_headless_daemon(args_rest)
+
+    if exe_base.startswith("opencode-desktop") or exe_base.startswith("opencode_"):
+        return not _is_headless_daemon(args_rest)
+
+    if "/opencode.app/" in exe_raw.replace("\\\\", "/").lower():
+        return True
+
+    # Node / Bun / Electron / Deno wrappers launching OpenCode
+    if exe_base in ("node", "node.exe", "bun", "bun.exe", "electron", "electron.exe", "deno", "deno.exe"):
+        for idx, tok in enumerate(args_rest):
+            if tok.endswith(".py"):
+                return False
+            norm_tok = tok.replace("\\\\", "/")
+            base_tok = os.path.basename(norm_tok)
+            if (
+                base_tok in ("opencode", "opencode.js", "opencode.mjs", "opencode.cjs", "opencode-cli", "opencode-desktop")
+                or "/opencode-ai/" in norm_tok
+                or "/.opencode/" in norm_tok
+                or "/opencode-desktop" in norm_tok
+            ):
+                return not _is_headless_daemon(args_rest[idx + 1 :])
+
+    return False
+
+
+def get_interactive_opencode_pids() -> Set[int]:
+    pids: Set[int] = set()
+    if OS_NAME == "linux":
+        proc_root = Path("/proc")
+        if not proc_root.exists():
+            return pids
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == SELF_PID:
+                continue
+            try:
+                raw_cmd = (entry / "cmdline").read_bytes()
+                argv = [x.decode("utf-8", errors="ignore") for x in raw_cmd.split(b"\\x00") if x]
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+                if _is_interactive_opencode_argv(argv, comm=comm):
+                    pids.add(pid)
+            except Exception:
+                continue
+    elif OS_NAME == "darwin":
+        try:
+            out = subprocess.check_output(["ps", "-ax", "-o", "pid=,command="], text=True, stderr=subprocess.DEVNULL)
+            for line in out.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) < 2 or not parts[0].isdigit():
+                    continue
+                pid = int(parts[0])
+                if pid == SELF_PID:
+                    continue
+                argv = parts[1].split()
+                if _is_interactive_opencode_argv(argv):
+                    pids.add(pid)
+        except Exception:
+            pass
+    elif OS_NAME == "windows":
+        try:
+            out = subprocess.check_output(
+                ["tasklist", "/FO", "CSV", "/NH"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            for row in csv.reader(io.StringIO(out)):
+                if len(row) < 2 or not row[1].strip().isdigit():
+                    continue
+                pid = int(row[1].strip())
+                if pid == SELF_PID:
+                    continue
+                img = row[0].strip()
+                if _is_interactive_opencode_argv([img], comm=img):
+                    pids.add(pid)
+        except Exception:
+            pass
+    return pids
+
+
+def _http_get_json(url: str, timeout: int = 3) -> Dict:
+    req = urllib.request.Request(url, headers={{"User-Agent": "OpenCode-Model-Reaper/1.0"}})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", errors="ignore"))
+
+
+def _http_post_json(url: str, payload: Dict, timeout: int = 15) -> bool:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={{"User-Agent": "OpenCode-Model-Reaper/1.0", "Content-Type": "application/json"}},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            r.read()
+            return 200 <= r.status < 300
+    except Exception:
+        return False
+
+
+def _llama_rss_mib() -> float:
+    if OS_NAME != "linux":
+        return 0.0
+    total_kb = 0
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip() != "llama-server":
+                continue
+            st = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r"^VmRSS:\\s+(\\d+)\\s+kB", st, re.MULTILINE)
+            if m:
+                total_kb += int(m.group(1))
+        except Exception:
+            continue
+    return total_kb / 1024.0
+
+
+def unload_ollama() -> List[str]:
+    freed: List[str] = []
+    try:
+        data = _http_get_json(f"http://{{OLLAMA_HOST}}:{{OLLAMA_PORT}}/api/ps", timeout=3)
+    except Exception:
+        return freed
+    for item in data.get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("model") or "").strip()
+        if not name:
+            continue
+        ok = _http_post_json(
+            f"http://{{OLLAMA_HOST}}:{{OLLAMA_PORT}}/api/generate",
+            {{"model": name, "prompt": "", "keep_alive": 0}},
+        )
+        if not ok:
+            ok = _http_post_json(
+                f"http://{{OLLAMA_HOST}}:{{OLLAMA_PORT}}/api/chat",
+                {{"model": name, "messages": [], "keep_alive": 0}},
+            )
+        if not ok:
+            ok = _http_post_json(
+                f"http://{{OLLAMA_HOST}}:{{OLLAMA_PORT}}/api/embed",
+                {{"model": name, "input": "", "keep_alive": 0}},
+            )
+        if not ok and shutil.which("ollama"):
+            ok = (subprocess.run(["ollama", "stop", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0)
+        if ok:
+            freed.append(name)
+    return freed
+
+
+def unload_llamacpp() -> List[str]:
+    freed: List[str] = []
+    loaded: List[str] = []
+    server_up = False
+    try:
+        data = _http_get_json(f"http://{{LLAMA_HOST}}:{{LLAMA_PORT}}/models", timeout=3)
+        server_up = True
+        for item in data.get("data") or []:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            status = item.get("status")
+            st_val = status.get("value") if isinstance(status, dict) else (status if isinstance(status, str) else "")
+            if str(st_val).lower() in ("loaded", "loading"):
+                loaded.append(str(item["id"]))
+    except Exception:
+        return freed
+
+    need_restart = False
+    for mid in loaded:
+        if _http_post_json(f"http://{{LLAMA_HOST}}:{{LLAMA_PORT}}/models/unload", {{"model": mid}}, timeout=20):
+            freed.append(mid)
+        else:
+            need_restart = True
+
+    if loaded:
+        time.sleep(1.0)
+        try:
+            data2 = _http_get_json(f"http://{{LLAMA_HOST}}:{{LLAMA_PORT}}/models", timeout=3)
+            for item in data2.get("data") or []:
+                status = item.get("status") if isinstance(item, dict) else None
+                st_val = status.get("value") if isinstance(status, dict) else (status if isinstance(status, str) else "")
+                if str(st_val).lower() in ("loaded", "loading"):
+                    need_restart = True
+                    break
+        except Exception:
+            pass
+    elif server_up and _llama_rss_mib() > 512.0:
+        need_restart = True
+
+    if need_restart:
+        if OS_NAME == "linux" and shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "restart", "llama-server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            freed.append("(restarted llama-server)")
+        elif OS_NAME == "darwin":
+            plist = Path.home() / "Library" / "LaunchAgents" / "com.opencode.llama-server.plist"
+            if plist.exists():
+                subprocess.run(["launchctl", "unload", str(plist)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["launchctl", "load", "-w", str(plist)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                freed.append("(restarted llama-server)")
+    return freed
+
+
+def main() -> None:
+    _log(f"Watcher started (pid={{SELF_PID}}, os={{OS_NAME}})")
+    had_session = bool(get_interactive_opencode_pids())
+    empty_since = None
+
+    while True:
+        try:
+            pids = get_interactive_opencode_pids()
+            if pids:
+                if not had_session:
+                    _log(f"OpenCode session detected (pids={{sorted(pids)}})")
+                had_session = True
+                empty_since = None
+            elif had_session:
+                now = time.monotonic()
+                if empty_since is None:
+                    empty_since = now
+                elif (now - empty_since) >= GRACE_SECONDS:
+                    if not get_interactive_opencode_pids():
+                        ol_freed = unload_ollama()
+                        lc_freed = unload_llamacpp()
+                        if ol_freed or lc_freed:
+                            _log(f"OpenCode exited -> unloaded Ollama={{ol_freed}}, llama-server={{lc_freed}}")
+                        else:
+                            _log("OpenCode exited -> engines already idle")
+                        had_session = False
+                        empty_since = None
+        except Exception as exc:
+            _log(f"Watcher error: {{exc}}")
+        time.sleep(POLL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def opencode_reaper_running(sys_info: Dict[str, str]) -> bool:
+    """Returns True if the OpenCode exit auto-unload watcher is currently active."""
+    os_name = sys_info["os"]
+    if os_name == "linux":
+        if shutil.which("systemctl"):
+            res = subprocess.run(
+                ["systemctl", "--user", "is-active", "--quiet", "opencode-model-reaper"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode == 0:
+                return True
+        # Fallback check for detached process (systems without systemd --user)
+        proc_root = Path("/proc")
+        if proc_root.exists():
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    raw = (entry / "cmdline").read_bytes()
+                    if b"unload-on-exit.py" in raw:
+                        return True
+                except Exception:
+                    pass
+        return False
+    elif os_name == "darwin":
+        out = run_capture(["launchctl", "list"])
+        if "com.opencode.model-reaper" in out:
+            return True
+        ps_out = run_capture(["ps", "-ax", "-o", "command="])
+        return "unload-on-exit.py" in ps_out
+    elif os_name == "windows":
+        out = run_capture([
+            "powershell", "-NoProfile", "-Command",
+            "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*unload-on-exit.py*' } | Select-Object -ExpandProperty ProcessId",
+        ])
+        return bool(out.strip())
+    return False
+
+
+def stop_and_remove_opencode_reaper(sys_info: Dict[str, str], delete_files: bool = True) -> None:
+    """Stops the OpenCode exit auto-unload watcher service/process and optionally removes its files."""
+    os_name = sys_info["os"]
+    if os_name == "linux":
+        if shutil.which("systemctl"):
+            run_cmd(["systemctl", "--user", "disable", "--now", "opencode-model-reaper"], check=False)
+        unit_path = Path.home() / ".config" / "systemd" / "user" / "opencode-model-reaper.service"
+        if delete_files and unit_path.exists():
+            unit_path.unlink(missing_ok=True)
+            if shutil.which("systemctl"):
+                run_cmd(["systemctl", "--user", "daemon-reload"], check=False)
+                run_cmd(["systemctl", "--user", "reset-failed", "opencode-model-reaper"], check=False)
+        run_cmd(["pkill", "-f", "unload-on-exit.py"], check=False)
+    elif os_name == "darwin":
+        plist = Path.home() / "Library" / "LaunchAgents" / "com.opencode.model-reaper.plist"
+        if plist.exists():
+            run_cmd(["launchctl", "unload", str(plist)], check=False)
+            if delete_files:
+                plist.unlink(missing_ok=True)
+        run_cmd(["pkill", "-f", "unload-on-exit.py"], check=False)
+    elif os_name == "windows":
+        run_cmd([
+            "powershell", "-NoProfile", "-Command",
+            "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*unload-on-exit.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+        ], check=False)
+        appdata = os.environ.get("APPDATA", "")
+        if delete_files and appdata:
+            vbs = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "opencode-model-reaper.vbs"
+            if vbs.exists():
+                vbs.unlink(missing_ok=True)
+
+    if delete_files:
+        if REAPER_SCRIPT_FILE.exists():
+            REAPER_SCRIPT_FILE.unlink(missing_ok=True)
+        if REAPER_LOG_FILE.exists():
+            REAPER_LOG_FILE.unlink(missing_ok=True)
+
+
+def install_and_start_opencode_reaper(sys_info: Dict[str, str]) -> bool:
+    """Installs and starts the lightweight background watcher that unloads models when OpenCode exits."""
+    REAPER_SCRIPT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    REAPER_SCRIPT_FILE.write_text(_build_reaper_script_source(), encoding="utf-8")
+    try:
+        os.chmod(REAPER_SCRIPT_FILE, 0o755)
+    except Exception:
+        pass
+
+    py_bin = sys.executable or shutil.which("python3") or shutil.which("python") or "/usr/bin/python3"
+    os_name = sys_info["os"]
+
+    if os_name == "linux":
+        if shutil.which("systemctl"):
+            unit_dir = Path.home() / ".config" / "systemd" / "user"
+            unit_dir.mkdir(parents=True, exist_ok=True)
+            unit_path = unit_dir / "opencode-model-reaper.service"
+            unit_content = (
+                "[Unit]\n"
+                "Description=OpenCode Model Auto-Unload Watcher (frees GPU/RAM when OpenCode exits)\n"
+                "After=network.target\n\n"
+                "[Service]\n"
+                "Type=simple\n"
+                f"ExecStart={py_bin} {REAPER_SCRIPT_FILE}\n"
+                "Restart=always\n"
+                "RestartSec=5\n"
+                "Nice=10\n\n"
+                "[Install]\n"
+                "WantedBy=default.target\n"
+            )
+            unit_path.write_text(unit_content, encoding="utf-8")
+            # Stop any manually spawned detached instance before systemd takes over
+            run_cmd(["pkill", "-f", "unload-on-exit.py"], check=False)
+            run_cmd(["systemctl", "--user", "daemon-reload"], check=False)
+            run_cmd(["systemctl", "--user", "enable", "--now", "opencode-model-reaper"], check=False)
+            run_cmd(["systemctl", "--user", "restart", "opencode-model-reaper"], check=False)
+            time.sleep(0.5)
+            if opencode_reaper_running(sys_info):
+                print("  Auto-unload watcher active (systemd --user: opencode-model-reaper).")
+                return True
+        # Fallback: detached background process
+        run_cmd(["pkill", "-f", "unload-on-exit.py"], check=False)
+        subprocess.Popen(
+            [py_bin, str(REAPER_SCRIPT_FILE)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        time.sleep(0.5)
+        ok = opencode_reaper_running(sys_info)
+        print("  Auto-unload watcher active (background process)." if ok else "  Warning: Could not verify auto-unload watcher.")
+        return ok
+
+    elif os_name == "darwin":
+        plist = Path.home() / "Library" / "LaunchAgents" / "com.opencode.model-reaper.plist"
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.opencode.model-reaper</string>
+  <key>ProgramArguments</key><array>
+    <string>{py_bin}</string>
+    <string>{REAPER_SCRIPT_FILE}</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+"""
+        plist.write_text(plist_content, encoding="utf-8")
+        run_cmd(["launchctl", "unload", str(plist)], check=False)
+        run_cmd(["launchctl", "load", "-w", str(plist)], check=False)
+        time.sleep(0.5)
+        ok = opencode_reaper_running(sys_info)
+        print("  Auto-unload watcher active (LaunchAgent: com.opencode.model-reaper)." if ok else "  Warning: Could not verify LaunchAgent.")
+        return ok
+
+    elif os_name == "windows":
+        stop_and_remove_opencode_reaper(sys_info, delete_files=False)
+        pyw = Path(py_bin).with_name("pythonw.exe")
+        runner = str(pyw) if pyw.exists() else py_bin
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            vbs_dir = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+            vbs_dir.mkdir(parents=True, exist_ok=True)
+            vbs = vbs_dir / "opencode-model-reaper.vbs"
+            vbs_cmd = f'"{runner}" "{REAPER_SCRIPT_FILE}"'.replace('"', '""')
+            vbs.write_text(f'Set WshShell = CreateObject("WScript.Shell")\nWshShell.Run "{vbs_cmd}", 0, False\n', encoding="utf-8")
+        subprocess.Popen(
+            [runner, str(REAPER_SCRIPT_FILE)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        time.sleep(0.5)
+        print("  Auto-unload watcher started (and registered in Windows Startup).")
+        return True
+
+    return False
+
+
+# ==============================================================================
+# OpenCode CLI & Desktop Install / Update (In-Place, No Duplicates)
+# ==============================================================================
+
+def fetch_latest_opencode_release() -> Dict:
+    return http_get_json("https://api.github.com/repos/anomalyco/opencode/releases/latest")
+
+
+def install_or_update_opencode_cli(sys_info: Dict[str, str], existing: List[Dict]) -> None:
+    is_update = len(existing) > 0
+    print(f"\n==> {'Updating existing' if is_update else 'Installing'} OpenCode CLI (v2)...")
+
+    if len(existing) > 1:
+        cleanup_duplicate_component("opencode_cli", existing, sys_info)
+        existing = detect_component_installs(sys_info)["opencode_cli"]
+
+    os_name = sys_info["os"]
+    family = sys_info["family"]
+    src = existing[0]["source"] if existing else ""
+
+    if is_update:
+        if src == "pacman":
+            run_cmd(["sudo", "pacman", "-Syu", "opencode"])
+            return
+        if src == "brew":
+            run_cmd(["brew", "upgrade", "anomalyco/tap/opencode-v2"], check=False)
+            return
+        if src == "npm":
+            run_cmd(["npm", "install", "-g", "@opencode/cli@latest"])
+            return
+        if src == "curl-opencode":
+            cli_bin = str(existing[0]["path"])
+            if run_cmd([cli_bin, "upgrade", "--major"], check=False) == 0 or run_cmd([cli_bin, "upgrade"], check=False) == 0:
+                return
+            run_shell("curl -fsSL https://opencode.ai/v2/install | bash")
+            return
+
+    if os_name == "linux":
+        if family == "arch":
+            run_cmd(["sudo", "pacman", "-S", "--needed", "opencode"])
+        else:
+            if run_shell("curl -fsSL https://opencode.ai/v2/install | bash", check=False) != 0 and shutil.which("npm"):
+                run_cmd(["npm", "install", "-g", "@opencode/cli@latest"])
+    elif os_name == "darwin":
+        if shutil.which("brew"):
+            if run_cmd(["brew", "install", "anomalyco/tap/opencode-v2"], check=False) != 0:
+                run_shell("curl -fsSL https://opencode.ai/v2/install | bash")
+        else:
+            run_shell("curl -fsSL https://opencode.ai/v2/install | bash")
+    elif os_name == "windows":
+        if shutil.which("npm"):
+            run_cmd(["npm", "install", "-g", "@opencode/cli@latest"])
+        else:
+            rel = fetch_latest_opencode_release()
+            arch_tag = "arm64" if sys_info["arch"] == "arm64" else "x64"
+            asset = next((a for a in rel.get("assets", []) if "windows" in a["name"].lower() and arch_tag in a["name"].lower() and a["name"].endswith(".zip")), None)
+            if not asset:
+                raise RuntimeError("Install Node.js or download Windows CLI from https://opencode.ai/download")
+            tmp_zip = Path(tempfile.gettempdir()) / asset["name"]
+            download_file_resume(asset["browser_download_url"], tmp_zip, asset.get("size", 0))
+            target_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "OpenCode" / "bin"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                zf.extractall(target_dir)
+            add_windows_user_path(target_dir)
+
+
+def install_or_update_opencode_desktop(sys_info: Dict[str, str], existing: List[Dict]) -> None:
+    is_update = len(existing) > 0
+    print(f"\n==> {'Updating existing' if is_update else 'Installing'} OpenCode Desktop (GUI)...")
+
+    if len(existing) > 1:
+        cleanup_duplicate_component("opencode_desktop", existing, sys_info)
+        existing = detect_component_installs(sys_info)["opencode_desktop"]
+
+    os_name = sys_info["os"]
+    family = sys_info["family"]
+    arch = sys_info["arch"]
+    src = existing[0]["source"] if existing else ""
+
+    if src == "flatpak":
+        run_cmd(["flatpak", "update", "-y", "io.opencode.Desktop"], check=False)
+        return
+
+    if os_name == "darwin" and shutil.which("brew"):
+        verb = "upgrade" if is_update else "install"
+        if run_cmd(["brew", verb, "--cask", "opencode-desktop"], check=False) == 0:
+            return
+
+    try:
+        rel = fetch_latest_opencode_release()
+        assets = rel.get("assets", [])
+    except Exception as e:
+        print(f"  Could not query GitHub releases ({e}). Visit https://opencode.ai/download")
+        return
+
+    def find_asset(*patterns: str) -> Optional[Dict]:
+        for a in assets:
+            if all(p.lower() in a["name"].lower() for p in patterns):
+                return a
+        return None
+
+    tmp_dir = Path(tempfile.gettempdir())
+    if os_name == "darwin":
+        ap = "arm64" if arch == "arm64" else "x64"
+        asset = find_asset("desktop", ap, ".dmg") or find_asset(ap, ".dmg")
+        if asset:
+            dmg = download_file_resume(asset["browser_download_url"], tmp_dir / asset["name"], asset.get("size", 0))
+            run_cmd(["open", str(dmg)])
+    elif os_name == "windows":
+        ap = "arm64" if arch == "arm64" else "x64"
+        asset = find_asset("desktop", "win", ap, ".exe") or find_asset("desktop", ".exe")
+        if asset:
+            exe = download_file_resume(asset["browser_download_url"], tmp_dir / asset["name"], asset.get("size", 0))
+            run_cmd([str(exe)], check=False)
+    elif os_name == "linux":
+        pats = ["arm64", "aarch64"] if arch == "arm64" else ["x86_64", "amd64", "x64"]
+
+        def find_lx(ext: str) -> Optional[Dict]:
+            for p in pats:
+                a = find_asset("desktop", p, ext) or find_asset(p, ext)
+                if a:
+                    return a
+            return find_asset("desktop", ext)
+
+        if (src == "appimage" or family not in ("debian", "redhat", "suse")) and (asset := find_lx(".AppImage")):
+            app_dir = Path.home() / ".local" / "bin"
+            app_dir.mkdir(parents=True, exist_ok=True)
+            app_path = app_dir / "opencode-desktop.AppImage"
+            download_file_resume(asset["browser_download_url"], app_path, asset.get("size", 0))
+            app_path.chmod(0o755)
+            d_dir = Path.home() / ".local" / "share" / "applications"
+            d_dir.mkdir(parents=True, exist_ok=True)
+            (d_dir / "opencode-desktop.desktop").write_text(
+                f"[Desktop Entry]\nName=OpenCode Desktop\nExec={app_path} --no-sandbox\n"
+                f"Type=Application\nCategories=Development;IDE;\nTerminal=false\n",
+                encoding="utf-8",
+            )
+        elif family == "debian" and (asset := find_lx(".deb")):
+            deb = download_file_resume(asset["browser_download_url"], tmp_dir / asset["name"], asset.get("size", 0))
+            if run_cmd(["sudo", "apt-get", "install", "-y", str(deb)], check=False) != 0:
+                run_cmd(["sudo", "dpkg", "-i", str(deb)])
+        elif family in ("redhat", "suse") and (asset := find_lx(".rpm")):
+            rpm = download_file_resume(asset["browser_download_url"], tmp_dir / asset["name"], asset.get("size", 0))
+            pm = "dnf" if shutil.which("dnf") else "zypper"
+            run_cmd(["sudo", pm, "install", "-y", str(rpm)])
+        elif asset := find_lx(".AppImage"):
+            app_dir = Path.home() / ".local" / "bin"
+            app_dir.mkdir(parents=True, exist_ok=True)
+            app_path = app_dir / "opencode-desktop.AppImage"
+            download_file_resume(asset["browser_download_url"], app_path, asset.get("size", 0))
+            app_path.chmod(0o755)
+# ==============================================================================
+# Zero-Duplication Shared Model Store (Ollama Blobs <-> llama-models Links)
+# ==============================================================================
+
+def _safe_ollama_chmod_target(path: Path) -> Path:
+    """Never chmod /var/lib or /usr/share; scope strictly to the ollama root directory."""
+    p = path.resolve() if path.exists() else path
+    for root in (Path("/var/lib/ollama"), Path("/usr/share/ollama")):
+        if p == root or root in p.parents:
+            return root
+    if p.name == "models" and p.parent.name == ".ollama":
+        return p.parent
+    return p
+
+
+def find_ollama_model_stores(prompt_fix_permissions: bool = True) -> List[Path]:
+    # On Linux/Arch/CachyOS, open 0700 /var/lib/ollama first so subpaths are visible without false duplicates
+    if prompt_fix_permissions and platform.system().lower() == "linux":
+        for sys_root in (Path("/var/lib/ollama"), Path("/usr/share/ollama")):
+            try:
+                if sys_root.exists() and sys_root.is_dir() and not os.access(sys_root, os.R_OK | os.X_OK):
+                    print(f"\n  [PERMISSION] {sys_root} is owned by 'ollama' and unreadable by your user.")
+                    if prompt_yes_no(f"  Grant read/execute access (sudo chmod -R a+rX {sys_root}) so llama-server can share blobs?", default=True):
+                        run_cmd(["sudo", "chmod", "-R", "a+rX", str(sys_root)], check=False)
+            except Exception:
+                pass
+
+    candidates: List[Path] = []
+    if env_dir := os.environ.get("OLLAMA_MODELS"):
+        candidates.append(Path(env_dir))
+    candidates += [
+        Path.home() / ".ollama" / "models",
+        Path("/var/lib/ollama/.ollama/models"),
+        Path("/var/lib/ollama/models"),
+        Path("/var/lib/ollama"),
+        Path("/usr/share/ollama/.ollama/models"),
+        Path("/usr/share/ollama/models"),
+    ]
+    found: List[Path] = []
+    seen = set()
+    for c in candidates:
+        try:
+            if c.exists() and c.is_dir():
+                rp = str(c.resolve())
+                if rp not in seen and ((c / "blobs").exists() or (c / "manifests").exists()):
+                    seen.add(rp)
+                    found.append(c)
+        except Exception:
+            pass
+    return found
+
+
+def ensure_linux_ollama_store_readable(store: Path) -> bool:
+    blobs = store / "blobs"
+    manifests = store / "manifests"
+    needs_chmod = False
+    try:
+        if manifests.exists():
+            list(manifests.rglob("*"))
+        if blobs.exists():
+            for b in blobs.iterdir():
+                if b.is_file() and not os.access(b, os.R_OK):
+                    needs_chmod = True
+                    break
+    except PermissionError:
+        needs_chmod = True
+
+    if not needs_chmod:
+        return True
+
+    if platform.system().lower() == "linux":
+        target = _safe_ollama_chmod_target(store)
+        print(f"\n  [PERMISSION] Some Ollama blobs/manifests in {target} are not readable by your user.")
+        if prompt_yes_no(f"  Grant read/execute access (sudo chmod -R a+rX {target}) so llama-server can share blobs?", default=True):
+            run_cmd(["sudo", "chmod", "-R", "a+rX", str(target)], check=False)
+            return True
+    return False
+
+
+def is_gguf_file(path: Path) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"GGUF"
+    except Exception:
+        return False
+
+
+_GGUF_SCALAR_SIZES = {
+    0: 1,   # UINT8
+    1: 1,   # INT8
+    2: 2,   # UINT16
+    3: 2,   # INT16
+    4: 4,   # UINT32
+    5: 4,   # INT32
+    6: 4,   # FLOAT32
+    7: 1,   # BOOL
+    10: 8,  # UINT64
+    11: 8,  # INT64
+    12: 8,  # FLOAT64
+}
+
+_GGUF_LLM_TENSOR_PREFIXES = (
+    "blk.",
+    "token_embd.",
+    "output.",
+    "output_norm.",
+)
+
+_GGUF_EMBEDDED_MM_PREFIXES = (
+    "v.",
+    "mm.",
+    "vision.",
+    "visual.",
+    "vision_tower.",
+    "vision_model.",
+    "model.visual.",
+    "multi_modal_projector.",
+    "mmproj.",
+    "a.",
+    "audio.",
+    "audio_tower.",
+    "mtmd.",
+)
+
+
+def inspect_gguf_for_llamacpp_compat(path: Path) -> Tuple[bool, str]:
+    """
+    Fast pure-Python GGUF v2/v3 header + tensor-table inspector (reads only the metadata/header).
+    Detects Ollama-native monolithic multimodal GGUFs (e.g., devstral-small-2, gemma3/4,
+    mistral-small3, qwen2.5vl/3.5, llama4) where vision/audio tensors are embedded inside
+    the main LLM blob. llama.cpp requires model + mmproj in separate GGUFs and otherwise
+    aborts with `done_getting_tensors: wrong number of tensors`.
+    """
+    def _read_exact(f, n: int) -> bytes:
+        buf = f.read(n)
+        if len(buf) != n:
+            raise EOFError("Truncated GGUF header")
+        return buf
+
+    def _skip_bytes(f, n: int) -> None:
+        if n <= 0:
+            return
+        if n <= 4096:
+            if len(f.read(n)) != n:
+                raise EOFError("Truncated GGUF payload")
+        else:
+            f.seek(n, os.SEEK_CUR)
+
+    def _skip_gguf_value(f, vtype: int, depth: int = 0) -> None:
+        if depth > 4:
+            raise ValueError("Nested GGUF array too deep")
+        sz = _GGUF_SCALAR_SIZES.get(vtype)
+        if sz is not None:
+            _skip_bytes(f, sz)
+            return
+        if vtype == 8:  # STRING
+            (slen,) = struct.unpack("<Q", _read_exact(f, 8))
+            _skip_bytes(f, slen)
+            return
+        if vtype == 9:  # ARRAY
+            elem_type, count = struct.unpack("<IQ", _read_exact(f, 12))
+            if count > 50_000_000:
+                raise ValueError("Unreasonable GGUF array count")
+            elem_sz = _GGUF_SCALAR_SIZES.get(elem_type)
+            if elem_sz is not None:
+                _skip_bytes(f, elem_sz * count)
+            elif elem_type == 8:
+                for _ in range(count):
+                    (slen,) = struct.unpack("<Q", _read_exact(f, 8))
+                    _skip_bytes(f, slen)
+            else:
+                for _ in range(count):
+                    _skip_gguf_value(f, elem_type, depth + 1)
+            return
+        raise ValueError(f"Unknown GGUF value type {vtype}")
+
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(4)
+            if magic != b"GGUF":
+                return False, "not a GGUF file"
+            version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(f, 20))
+            if version not in (2, 3) or tensor_count > 100_000 or kv_count > 100_000:
+                return True, f"unverified GGUF v{version}"
+
+            arch = "unknown"
+            for _ in range(kv_count):
+                (klen,) = struct.unpack("<Q", _read_exact(f, 8))
+                if klen > 65536:
+                    return True, "unverified (oversized key)"
+                key = _read_exact(f, klen).decode("utf-8", errors="ignore")
+                (vtype,) = struct.unpack("<I", _read_exact(f, 4))
+                if key == "general.architecture" and vtype == 8:
+                    (slen,) = struct.unpack("<Q", _read_exact(f, 8))
+                    if slen <= 256:
+                        arch = _read_exact(f, slen).decode("utf-8", errors="ignore")
+                    else:
+                        _skip_bytes(f, slen)
+                else:
+                    _skip_gguf_value(f, vtype)
+
+            n_llm = 0
+            n_mm = 0
+            for _ in range(tensor_count):
+                (nlen,) = struct.unpack("<Q", _read_exact(f, 8))
+                if nlen > 4096:
+                    return True, "unverified (oversized tensor name)"
+                tname = _read_exact(f, nlen).decode("utf-8", errors="ignore")
+                (n_dims,) = struct.unpack("<I", _read_exact(f, 4))
+                if n_dims > 16:
+                    return True, "unverified (invalid tensor dims)"
+                # Skip dimensions (n_dims * uint64) + ggml_type (uint32) + offset (uint64)
+                _skip_bytes(f, n_dims * 8 + 12)
+
+                if tname.startswith(_GGUF_EMBEDDED_MM_PREFIXES):
+                    n_mm += 1
+                elif tname.startswith(_GGUF_LLM_TENSOR_PREFIXES):
+                    n_llm += 1
+
+            if n_llm > 0 and n_mm > 0:
+                return (
+                    False,
+                    f"Ollama monolithic multimodal GGUF ({arch}, {tensor_count} tensors: {n_llm} text + {n_mm} embedded vision/audio) — llama.cpp requires separate model + mmproj GGUFs",
+                )
+            return True, f"OK ({arch}, {tensor_count} tensors)"
+    except Exception:
+        # Fail open on unexpected/permission errors so valid GGUFs are never mistakenly blocked
+        return True, "unverified"
+
+
+def create_zero_copy_link(src: Path, dst: Path) -> str:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        try:
+            if dst.resolve() == src.resolve():
+                return "exists"
+        except Exception:
+            pass
+        dst.unlink(missing_ok=True)
+
+    try:
+        os.symlink(src, dst)
+        return "symlink"
+    except OSError:
+        # Windows unprivileged fallback: NTFS hardlink (same volume, 0 extra bytes!)
+        os.link(src, dst)
+        return "hardlink"
+
+
+def scan_ollama_manifests(store: Path) -> List[Dict]:
+    manifests_dir = store / "manifests"
+    blobs_dir = store / "blobs"
+    results = []
+    if not manifests_dir.exists():
+        return results
+
+    for mf in manifests_dir.rglob("*"):
+        if not mf.is_file():
+            continue
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        rel = mf.relative_to(manifests_dir).parts
+        if len(rel) >= 4:
+            reg, ns, model, tag = rel[0], rel[1], rel[2], rel[3]
+            if reg == "registry.ollama.ai" and ns == "library":
+                friendly = f"{model}:{tag}"
+            elif reg == "hf.co":
+                friendly = f"hf.co/{ns}/{model}:{tag}"
+            else:
+                friendly = f"{ns}/{model}:{tag}"
+        else:
+            friendly = "/".join(rel)
+
+        model_blob = None
+        proj_blob = None
+        total_size = 0
+        for layer in data.get("layers", []):
+            mt = layer.get("mediaType", "")
+            dg = layer.get("digest", "").replace(":", "-")
+            total_size += layer.get("size", 0)
+            bp = blobs_dir / dg
+            if mt == "application/vnd.ollama.image.model" and bp.exists():
+                model_blob = bp
+            elif mt == "application/vnd.ollama.image.projector" and bp.exists():
+                proj_blob = bp
+
+        if model_blob and is_gguf_file(model_blob):
+            results.append({
+                "name": friendly,
+                "safe_dir": re.sub(r'[^a-zA-Z0-9._-]', '-', friendly.replace(":", "-")),
+                "model_blob": model_blob,
+                "proj_blob": proj_blob,
+                "size": total_size,
+            })
+    return results
+
+
+def sync_shared_models_between_engines(backend: str) -> Dict[str, List[str]]:
+    """
+    Ensures every compatible local model exists ONCE on disk and is linked cleanly to enabled engines.
+    Automatically skips and unlinks Ollama monolithic multimodal GGUF blobs that llama.cpp cannot load.
+    """
+    summary: Dict[str, List[str]] = {
+        "linked": [],
+        "skipped_incompatible": [],
+        "removed_incompatible": [],
+    }
+    stores = find_ollama_model_stores()
+    mdir = get_llama_models_dir()
+    mdir.mkdir(parents=True, exist_ok=True)
+
+    ollama_entries: List[Dict] = []
+    for st in stores:
+        ensure_linux_ollama_store_readable(st)
+        ollama_entries.extend(scan_ollama_manifests(st))
+
+    if backend in ("llamacpp", "both") and ollama_entries:
+        print(f"\n==> Checking & linking {len(ollama_entries)} Ollama GGUF model(s) into {mdir} (0 extra disk space)...")
+        for item in ollama_entries:
+            compat, reason = inspect_gguf_for_llamacpp_compat(item["model_blob"])
+            d = mdir / item["safe_dir"]
+            dst_model = d / f"{item['safe_dir']}.gguf"
+            if not compat:
+                summary["skipped_incompatible"].append(item["safe_dir"])
+                cleaned_existing = False
+                if d.exists():
+                    for candidate in list(d.glob("*.gguf")):
+                        if candidate.is_symlink():
+                            candidate.unlink(missing_ok=True)
+                            cleaned_existing = True
+                    if d.is_dir() and not any(d.iterdir()):
+                        d.rmdir()
+                if cleaned_existing:
+                    summary["removed_incompatible"].append(item["safe_dir"])
+                    print(f"  [CLEANED] Removed incompatible llama.cpp link '{item['safe_dir']}' ({reason})")
+                else:
+                    print(f"  [OLLAMA-ONLY] Skipped linking '{item['name']}' to llama.cpp ({reason})")
+                print("                -> Use via Ollama provider, or download a split Hugging Face GGUF (Option 3 -> 2) for llama.cpp.")
+                continue
+
+            d.mkdir(parents=True, exist_ok=True)
+            kind = create_zero_copy_link(item["model_blob"], dst_model)
+            if item["proj_blob"]:
+                # llama-server --models-dir requires mmproj filenames to start with "mmproj"
+                legacy_proj = d / f"{item['safe_dir']}-mmproj.gguf"
+                if legacy_proj.is_symlink():
+                    legacy_proj.unlink(missing_ok=True)
+                create_zero_copy_link(item["proj_blob"], d / f"mmproj-{item['safe_dir']}.gguf")
+            if kind != "exists":
+                summary["linked"].append(item["safe_dir"])
+                print(f"  Linked [{kind}]: {item['name']} -> {dst_model.name}")
+
+    # Sweep existing llama-models symlinks: remove dangling links AND any stale incompatible monolithic symlinks
+    for gguf in list(mdir.rglob("*.gguf")):
+        if not gguf.is_symlink():
+            continue
+        if not gguf.exists():
+            print(f"  Cleaned dangling link: {gguf}")
+            gguf.unlink(missing_ok=True)
+            if gguf.parent != mdir and gguf.parent.exists() and not any(gguf.parent.iterdir()):
+                gguf.parent.rmdir()
+            continue
+        if "mmproj" not in gguf.name.lower():
+            compat, reason = inspect_gguf_for_llamacpp_compat(gguf)
+            if not compat:
+                model_dir_name = gguf.parent.name if gguf.parent != mdir else gguf.stem
+                print(f"  [CLEANED] Removed incompatible symlink '{gguf.name}' ({reason})")
+                gguf.unlink(missing_ok=True)
+                if model_dir_name not in summary["removed_incompatible"]:
+                    summary["removed_incompatible"].append(model_dir_name)
+                if gguf.parent != mdir and gguf.parent.exists() and not any(gguf.parent.iterdir()):
+                    gguf.parent.rmdir()
+
+    return summary
+
+
+def audit_and_cleanup_duplicates(sys_info: Dict[str, str], backend: str) -> None:
+    print("\n" + "=" * 74)
+    print("  Duplicate Component & Duplicate Model Weight Audit")
+    print("=" * 74)
+
+    installs = detect_component_installs(sys_info)
+    found_any_dup = False
+    for comp, label in [
+        ("opencode_cli", "OpenCode CLI"),
+        ("opencode_desktop", "OpenCode Desktop"),
+        ("ollama", "Ollama"),
+        ("llamacpp", "llama.cpp (llama-server)"),
+    ]:
+        if len(installs[comp]) > 1:
+            found_any_dup = True
+            cleanup_duplicate_component(comp, installs[comp], sys_info)
+        else:
+            status = f"{installs[comp][0]['path']} [{installs[comp][0]['source']}]" if installs[comp] else "Not installed"
+            print(f"  OK  {label:<22}: {status}")
+
+    # Check duplicate Ollama model stores
+    stores = find_ollama_model_stores()
+    if len(stores) > 1:
+        found_any_dup = True
+        print("\n  [DUPLICATE OLLAMA MODEL STORES DETECTED]:")
+        for i, st in enumerate(stores, 1):
+            sz = sum(f.stat().st_size for f in st.rglob("*") if f.is_file()) / (1024 ** 3)
+            print(f"    {i}) {st}  ({sz:.1f} GiB)")
+        print("  Note: Usually caused by running Ollama both as systemd service and manual user.")
+        print("  Clean the unused store manually or remove unneeded models after verifying 'ollama list'.")
+
+    # Check standalone unlinked GGUF files in llama-models when Ollama is active
+    mdir = get_llama_models_dir()
+    if mdir.exists() and stores and backend in ("ollama", "both"):
+        standalone_dirs = []
+        for d in sorted(mdir.iterdir()):
+            if d.is_dir():
+                real_ggufs = [f for f in d.glob("*.gguf") if not f.is_symlink() and f.stat().st_nlink == 1 and "mmproj" not in f.name.lower()]
+                if real_ggufs:
+                    standalone_dirs.append((d, real_ggufs))
+        if standalone_dirs:
+            found_any_dup = True
+            print("\n  [STANDALONE GGUFs IN llama-models/] (not yet deduplicated via Ollama blobs):")
+            for d, files in standalone_dirs:
+                sz = sum(f.stat().st_size for f in d.glob("*.gguf")) / (1024 ** 3)
+                print(f"    - {d.name} ({sz:.2f} GiB)")
+            if prompt_yes_no("  Import these into Ollama and replace local copies with 0-byte links to Ollama blobs?", default=True) and ensure_ollama_running(sys_info):
+                for d, files in standalone_dirs:
+                    model_name = d.name.lower()
+                    mf = d / "Modelfile.tmp"
+                    mmprojs = [f for f in sorted(d.glob("*.gguf")) if "mmproj" in f.name.lower()]
+                    mf_lines = [f"FROM {f}" for f in sorted(files)] + [f"FROM {mp}" for mp in mmprojs]
+                    mf.write_text("\n".join(mf_lines) + "\n", encoding="utf-8")
+                    try:
+                        run_cmd(["ollama", "create", model_name, "-f", str(mf)])
+                        mf.unlink(missing_ok=True)
+                        for f in d.glob("*.gguf"):
+                            f.unlink(missing_ok=True)
+                        sync_shared_models_between_engines(backend)
+                    except Exception as e:
+                        print(f"    Skipped {d.name}: {e}")
+                        mf.unlink(missing_ok=True)
+
+    # Check partial files in Ollama blobs
+    for st in stores:
+        partials = list((st / "blobs").glob("*-partial*")) if (st / "blobs").exists() else []
+        if partials:
+            found_any_dup = True
+            sz = sum(p.stat().st_size for p in partials) / (1024 ** 3)
+            if prompt_yes_no(f"\n  Found {len(partials)} incomplete Ollama download partial(s) ({sz:.2f} GiB) in {st}. Delete?", default=True):
+                for p in partials:
+                    try:
+                        p.unlink()
+                    except PermissionError:
+                        run_cmd(["sudo", "rm", "-f", str(p)], check=False)
+
+    if not found_any_dup:
+        print("\n  No duplicate binaries or duplicate model weights found!")
+
+
+# ==============================================================================
+# Unified Model Downloader (Respects Backend & Prevents Duplicate Downloads)
+# ==============================================================================
+
+def get_installed_ollama_models() -> List[str]:
+    if ollama_api_up():
+        try:
+            data = http_get_json(f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/api/tags", timeout=3)
+            names = [m["name"] for m in data.get("models", []) if m.get("name")]
+            if names:
+                return names
+        except Exception:
+            pass
+    if shutil.which("ollama"):
+        try:
+            out = subprocess.check_output(["ollama", "list"], text=True, stderr=subprocess.DEVNULL)
+            return [ln.split()[0] for ln in out.strip().splitlines()[1:] if ln.strip()]
+        except Exception:
+            pass
+    return []
+
+
+def get_installed_llamacpp_models() -> List[str]:
+    # Prefer live model IDs directly from llama-server so opencode.json matches router mode exactly
+    try:
+        data = http_get_json(f"http://{LLAMA_HOST}:{LLAMA_PORT}/v1/models", timeout=3)
+        live_ids = [m["id"] for m in data.get("data", []) if m.get("id")]
+        if live_ids:
+            return live_ids
+    except Exception:
+        pass
+
+    mdir = get_llama_models_dir()
+    if not mdir.exists():
+        return []
+    found = []
+    for entry in sorted(mdir.iterdir()):
+        if entry.is_dir() and any(f for f in entry.glob("*.gguf") if "mmproj" not in f.name.lower()):
+            found.append(entry.name)
+    return found
+
+
+def fetch_hf_repo_files(repo: str) -> List[Dict]:
+    url = f"https://huggingface.co/api/models/{urllib.parse.quote(repo, safe='/')}?blobs=true"
+    data = http_get_json(url, timeout=20)
+    return [{"name": s["rfilename"], "size": s.get("size", 0)} for s in data.get("siblings", []) if s.get("rfilename", "").lower().endswith(".gguf")]
+
+
+def download_and_link_model(
+    sys_info: Dict[str, str],
+    backend: str,
+    ollama_tag: Optional[str] = None,
+    hf_repo: Optional[str] = None,
+    hf_quant: str = "Q4_K_M",
+    alias: Optional[str] = None,
+) -> None:
+    """
+    Downloads a model ONCE and shares it across whichever engines are enabled:
+      - ollama only: `ollama pull` (or `ollama create` for multi-shard HF)
+      - llamacpp only: direct GGUF download into `llama-models/`
+      - both: pulls into Ollama canonical store, then creates 0-byte links into `llama-models/`
+    Skips if already present on disk!
+    """
+    installed_ol = set(get_installed_ollama_models())
+    installed_lc = set(get_installed_llamacpp_models())
+
+    if ollama_tag and not hf_repo:
+        if backend in ("ollama", "both"):
+            if ollama_tag in installed_ol or f"{ollama_tag}:latest" in installed_ol:
+                print(f"--- Skipping {ollama_tag} (already downloaded in Ollama) ---")
+            else:
+                ensure_ollama_running(sys_info)
+                print(f"\n--- Pulling {ollama_tag} into shared store ---")
+                run_cmd(["ollama", "pull", ollama_tag])
+            if backend == "both":
+                sync_shared_models_between_engines("both")
+            return
+        else:
+            print(f"  Note: '{ollama_tag}' is an Ollama library tag; searching Hugging Face GGUFs instead or pull via HF.")
+            return
+
+    if hf_repo:
+        clean_name = alias or f"{hf_repo.split('/')[-1].replace('-GGUF', '')}-{hf_quant}"
+        clean_name = re.sub(r'[^a-zA-Z0-9._-]', '-', clean_name)
+        ol_name = clean_name.lower()
+
+        if backend in ("ollama", "both") and (ol_name in installed_ol or f"{ol_name}:latest" in installed_ol or f"hf.co/{hf_repo}:{hf_quant}" in installed_ol):
+            print(f"--- Skipping {clean_name} (already exists in Ollama) ---")
+            if backend == "both":
+                sync_shared_models_between_engines("both")
+            return
+        if backend == "llamacpp" and clean_name in installed_lc:
+            print(f"--- Skipping {clean_name} (already exists in llama-models) ---")
+            return
+
+        files = fetch_hf_repo_files(hf_repo)
+        model_files = [f for f in files if "mmproj" not in f["name"].lower()]
+        mmproj_files = [f for f in files if "mmproj" in f["name"].lower()]
+        q_low = hf_quant.lower()
+        matched = [f for f in model_files if q_low in f["name"].lower()]
+        if not matched:
+            for fb in ("ud-q4_k_xl", "q4_k_m", "iq4_xs", "q6_k", "q8_0"):
+                matched = [f for f in model_files if fb in f["name"].lower()]
+                if matched:
+                    hf_quant = fb.upper()
+                    break
+        if not matched:
+            raise RuntimeError(f"Quant '{hf_quant}' not found in {hf_repo}.")
+
+        if len(matched) > 1:
+            base0 = re.sub(r'-\d{5}-of-\d{5}\.gguf$', '', matched[0]["name"], flags=re.I)
+            matched = [f for f in matched if re.sub(r'-\d{5}-of-\d{5}\.gguf$', '', f["name"], flags=re.I) == base0]
+
+        is_single = (len(matched) == 1) and not mmproj_files
+
+        if backend in ("ollama", "both") and is_single:
+            ensure_ollama_running(sys_info)
+            hf_ref = f"hf.co/{hf_repo}:{hf_quant}"
+            print(f"\n--- Pulling {hf_ref} via Ollama ---")
+            if run_cmd(["ollama", "pull", hf_ref], check=False) == 0:
+                run_cmd(["ollama", "cp", hf_ref, ol_name], check=False)
+                run_cmd(["ollama", "rm", hf_ref], check=False)
+                if backend == "both":
+                    sync_shared_models_between_engines("both")
+                return
+
+        target_dir = (Path(tempfile.gettempdir()) / f"dl-{clean_name}") if backend in ("ollama", "both") else (get_llama_models_dir() / clean_name)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for mf in matched:
+            url = f"https://huggingface.co/{hf_repo}/resolve/main/{urllib.parse.quote(mf['name'])}"
+            download_file_resume(url, target_dir / Path(mf["name"]).name, mf.get("size", 0))
+
+        chosen_mmproj = None
+        for pref in ("f16", "bf16", "q8_0", ""):
+            chosen_mmproj = next((m for m in mmproj_files if pref in m["name"].lower()), None)
+            if chosen_mmproj:
+                break
+        if chosen_mmproj:
+            url = f"https://huggingface.co/{hf_repo}/resolve/main/{urllib.parse.quote(chosen_mmproj['name'])}"
+            download_file_resume(url, target_dir / Path(chosen_mmproj["name"]).name, chosen_mmproj.get("size", 0))
+
+        if backend in ("ollama", "both"):
+            ensure_ollama_running(sys_info)
+            mf_path = target_dir / "Modelfile"
+            mf_lines = [f"FROM {target_dir / Path(mf['name']).name}" for mf in matched]
+            if chosen_mmproj:
+                mf_lines.append(f"FROM {target_dir / Path(chosen_mmproj['name']).name}")
+            mf_path.write_text("\n".join(mf_lines) + "\n", encoding="utf-8")
+            print(f"--- Importing into Ollama canonical blob store as '{ol_name}' ---")
+            run_cmd(["ollama", "create", ol_name, "-f", str(mf_path)])
+            shutil.rmtree(target_dir, ignore_errors=True)
+            if backend == "both":
+                sync_shared_models_between_engines("both")
+
+
+# ==============================================================================
+# OpenCode v2 Config Sync (Supports Ollama, llama.cpp, or Both)
+# ==============================================================================
+
+def sync_opencode_v2_config(
+    backend: str,
+    ctx_limit: int = 131072,
+    local_only: bool = False,
+    default_provider: Optional[str] = None,
+) -> Tuple[str, str]:
+    cfg_dir = OPENCODE_CONFIG_DIR
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = cfg_dir / "opencode.json"
+
+    existing: Dict = {}
+    if cfg_path.exists():
+        shutil.copy2(cfg_path, cfg_dir / f"opencode.json.bak.{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}")
+        try:
+            existing = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+
+    cfg = dict(existing)
+    cfg["$schema"] = "https://opencode.ai/config.json"
+
+    providers = cfg.get("providers", {})
+    if not isinstance(providers, dict):
+        providers = {}
+
+    enabled_list: List[str] = []
+    ol_models: List[str] = []
+    lc_models: List[str] = []
+
+    if backend in ("ollama", "both"):
+        ol_models = get_installed_ollama_models()
+        providers["ollama"] = {
+            "settings": {"baseURL": f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/v1"}
+        }
+        enabled_list.append("ollama")
+    else:
+        providers.pop("ollama", None)
+
+    if backend in ("llamacpp", "both"):
+        lc_models = get_installed_llamacpp_models()
+        if lc_models or backend == "llamacpp":
+            models_map = {
+                mid: {"name": f"{mid} (llama.cpp)", "limit": {"context": ctx_limit, "output": 32768}}
+                for mid in lc_models
+            } or {"default": {"name": "Local llama-server", "limit": {"context": ctx_limit, "output": 32768}}}
+
+            providers["llama.cpp"] = {
+                "package": "@opencode/ai/providers/openai-compatible",
+                "name": "llama-server (local)",
+                "settings": {
+                    "baseURL": f"http://{LLAMA_HOST}:{LLAMA_PORT}/v1",
+                    "apiKey": "no-key",
+                },
+                "models": models_map,
+            }
+            enabled_list.append("llama.cpp")
+        else:
+            providers.pop("llama.cpp", None)
+    else:
+        providers.pop("llama.cpp", None)
+
+    # Determine active default provider & valid model ID
+    if backend == "llamacpp":
+        chosen_provider = "llama.cpp"
+    elif backend == "ollama":
+        chosen_provider = "ollama"
+    else:
+        if default_provider in ("ollama", "llama.cpp"):
+            chosen_provider = default_provider
+        else:
+            chosen_provider = "ollama" if ol_models else ("llama.cpp" if lc_models else "ollama")
+        if chosen_provider == "ollama" and not ol_models and lc_models:
+            chosen_provider = "llama.cpp"
+        elif chosen_provider == "llama.cpp" and not lc_models and ol_models:
+            chosen_provider = "ollama"
+
+    prev_model = existing.get("model") if isinstance(existing.get("model"), dict) else {}
+    prev_pid = prev_model.get("providerID")
+    prev_mid = prev_model.get("model")
+
+    if chosen_provider == "llama.cpp":
+        if prev_pid == "llama.cpp" and prev_mid in lc_models:
+            chosen_model = prev_mid
+        else:
+            chosen_model = lc_models[0] if lc_models else "default"
+    else:
+        if prev_pid == "ollama" and prev_mid in ol_models:
+            chosen_model = prev_mid
+        else:
+            chosen_model = ol_models[0] if ol_models else "flint:40b"
+
+    cfg["providers"] = providers
+    cfg["model"] = {"providerID": chosen_provider, "model": chosen_model}
+
+    if local_only:
+        cfg["enabled_providers"] = enabled_list
+        cfg["share"] = "disabled"
+    else:
+        cfg.pop("enabled_providers", None)
+
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    print(f"  Updated OpenCode v2 config: {cfg_path}")
+    print(f"    Active providers : {', '.join(enabled_list)}")
+    print(f"    Default model    : {chosen_provider}/{chosen_model}")
+    if chosen_provider == "llama.cpp" and not llama_server_up():
+        print(f"  [WARNING] llama-server is NOT responding on http://{LLAMA_HOST}:{LLAMA_PORT}/v1 — OpenCode will get ECONNREFUSED until started (run Option 8).")
+    elif chosen_provider == "ollama" and not ollama_api_up():
+        print(f"  [WARNING] Ollama is NOT responding on http://{OLLAMA_HOST}:{OLLAMA_PORT}/v1 — OpenCode will get ECONNREFUSED until started (run Option 8).")
+    if shutil.which("opencode"):
+        run_cmd(["opencode", "reload"], check=False)
+    return chosen_provider, chosen_model
+
+
+# ==============================================================================
+# Linux AMD GPU 104 GiB ttm.pages_limit Unlocker & 4 GiB TTM Pool Cap / Drain
+# ==============================================================================
+
+def get_current_ttm_pages() -> Optional[int]:
+    p = Path("/sys/module/ttm/parameters/pages_limit")
+    if p.exists():
+        try:
+            return int(p.read_text().strip())
+        except Exception:
+            pass
+    return None
+
+
+def get_current_ttm_pool_pages() -> Optional[int]:
+    p = Path("/sys/module/ttm/parameters/page_pool_size")
+    if p.exists():
+        try:
+            return int(p.read_text().strip())
+        except Exception:
+            pass
+    return None
+
+
+def _pages_to_gib(pages: Optional[int]) -> str:
+    if pages is None:
+        return "unknown"
+    return f"{(pages * 4096) / (1024 ** 3):.1f} GiB"
+
+
+def _strip_comments(text: str) -> str:
+    return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+
+
+def _inspect_ttm_persistent_configs(
+    target_pages: int,
+    target_pool_pages: int,
+    target_mib: int,
+) -> Tuple[bool, bool, List[str]]:
+    """
+    Inspects /etc/modprobe.d/ttm-amdgpu.conf and bootloader configs.
+    Returns (needs_update, has_oversized_pool_config, findings).
+    """
+    needs_update = False
+    has_oversized_pool = False
+    findings: List[str] = []
+
+    modprobe_cfg = Path("/etc/modprobe.d/ttm-amdgpu.conf")
+    if not modprobe_cfg.exists():
+        needs_update = True
+        findings.append(f"{modprobe_cfg} does not exist yet")
+    else:
+        try:
+            txt = _strip_comments(modprobe_cfg.read_text(errors="ignore"))
+            m_lim = re.search(r'\bpages_limit=(\d+)', txt)
+            m_pool = re.search(r'\bpage_pool_size=(\d+)', txt)
+            m_gtt = re.search(r'\bgttsize=(\d+)', txt)
+            if not m_lim or int(m_lim.group(1)) < target_pages:
+                needs_update = True
+                findings.append(f"{modprobe_cfg} pages_limit is below {target_pages}")
+            if not m_pool or int(m_pool.group(1)) > target_pool_pages:
+                needs_update = True
+                if m_pool and int(m_pool.group(1)) > target_pool_pages:
+                    has_oversized_pool = True
+                    findings.append(
+                        f"{modprobe_cfg} has oversized page_pool_size={m_pool.group(1)} "
+                        f"({_pages_to_gib(int(m_pool.group(1)))}; should be {target_pool_pages} / {_pages_to_gib(target_pool_pages)})"
+                    )
+                else:
+                    findings.append(f"{modprobe_cfg} is missing page_pool_size={target_pool_pages}")
+            if not m_gtt or int(m_gtt.group(1)) < target_mib:
+                needs_update = True
+                findings.append(f"{modprobe_cfg} gttsize is below {target_mib}")
+        except Exception:
+            pass
+
+    for cfg in (Path("/etc/sdboot-manage.conf"), Path("/etc/default/limine"), Path("/etc/default/grub")):
+        if not cfg.exists():
+            continue
+        try:
+            txt = _strip_comments(cfg.read_text(errors="ignore"))
+            for m in re.finditer(r'\bttm\.page_pool_size=(\d+)', txt):
+                val = int(m.group(1))
+                if val > target_pool_pages:
+                    needs_update = True
+                    has_oversized_pool = True
+                    findings.append(
+                        f"{cfg} has oversized ttm.page_pool_size={val} "
+                        f"({_pages_to_gib(val)}; should be {target_pool_pages} / {_pages_to_gib(target_pool_pages)})"
+                    )
+            for m in re.finditer(r'\bttm\.pages_limit=(\d+)', txt):
+                val = int(m.group(1))
+                if val < target_pages:
+                    needs_update = True
+                    findings.append(f"{cfg} has ttm.pages_limit={val} (below {target_pages})")
+        except Exception:
+            pass
+
+    return needs_update, has_oversized_pool, findings
+
+
+def _update_bootloader_kparams(raw_txt: str, key_pattern: str, append_line: str, kparams: str) -> str:
+    """Safely strips existing TTM/amdgpu kernel params without consuming closing quotes, then injects updated params."""
+    cleaned = re.sub(
+        r'[ \t]*(?:ttm\.pages_limit|ttm\.page_pool_size|amdgpu\.gttsize)=[^\s"\']+',
+        '',
+        raw_txt,
+    )
+    pattern = re.compile(rf'^({key_pattern}")([^"]*)(")', re.M)
+    if pattern.search(cleaned):
+        def _repl(match: re.Match) -> str:
+            prefix, inner, suffix = match.group(1), match.group(2), match.group(3)
+            leading_space = " " if (inner.startswith(" ") or prefix.endswith('+="')) else ""
+            inner_clean = re.sub(r'[ \t]{2,}', ' ', inner).strip()
+            if inner_clean:
+                return f"{prefix}{leading_space}{inner_clean} {kparams}{suffix}"
+            return f"{prefix}{leading_space}{kparams}{suffix}"
+        return pattern.sub(_repl, cleaned, count=1)
+    sep = "" if cleaned.endswith("\n") or not cleaned else "\n"
+    return f"{cleaned}{sep}{append_line}\n"
+
+
+def _strip_bootloader_ttm_kparams(raw_txt: str) -> Tuple[str, bool]:
+    """Removes ttm.pages_limit / ttm.page_pool_size / amdgpu.gttsize params cleanly from a bootloader config."""
+    param_re = re.compile(r'[ \t]*(?:ttm\.pages_limit|ttm\.page_pool_size|amdgpu\.gttsize)=[^\s"\']+')
+    if not param_re.search(raw_txt):
+        return raw_txt, False
+
+    def _clean_quoted_val(m: re.Match) -> str:
+        prefix, inner = m.group(1), m.group(2)
+        stripped = re.sub(r'[ \t]{2,}', ' ', inner).strip()
+        if not stripped:
+            return f'{prefix}""'
+        lead = " " if prefix.endswith("+=") else ""
+        return f'{prefix}"{lead}{stripped}"'
+
+    out_lines: List[str] = []
+    for line in raw_txt.splitlines():
+        if not param_re.search(line):
+            out_lines.append(line)
+            continue
+        cleaned_line = param_re.sub('', line)
+        # Collapse extra internal spaces inside quotes without eating the closing quote
+        cleaned_line = re.sub(
+            r'((?:LINUX_OPTIONS|GRUB_CMDLINE_LINUX_DEFAULT|KERNEL_CMDLINE\[default\]\+?)=)"([^"]*)"',
+            _clean_quoted_val,
+            cleaned_line,
+        )
+        # If an appended KERNEL_CMDLINE[default]+="" line is now completely empty, drop it cleanly
+        if re.match(r'^\s*KERNEL_CMDLINE\[default\]\+=\s*""\s*$', cleaned_line):
+            continue
+        out_lines.append(cleaned_line)
+
+    result = "\n".join(out_lines) + ("\n" if raw_txt.endswith("\n") else "")
+    return result, (result != raw_txt)
+
+
+def _has_linux_amd_ttm_tweaks() -> bool:
+    """Returns True if /etc/modprobe.d/ttm-amdgpu.conf or bootloader TTM/amdgpu params exist."""
+    if platform.system().lower() != "linux":
+        return False
+    if Path("/etc/modprobe.d/ttm-amdgpu.conf").exists():
+        return True
+    param_re = re.compile(r'\b(?:ttm\.pages_limit|ttm\.page_pool_size|amdgpu\.gttsize)=')
+    for cfg in (Path("/etc/sdboot-manage.conf"), Path("/etc/default/limine"), Path("/etc/default/grub")):
+        if cfg.exists():
+            try:
+                if param_re.search(_strip_comments(cfg.read_text(errors="ignore"))):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def revert_linux_amd_ttm_config() -> None:
+    """Removes /etc/modprobe.d/ttm-amdgpu.conf, strips TTM/amdgpu params from bootloaders, and rebuilds initramfs."""
+    if platform.system().lower() != "linux":
+        return
+    print("\n==> Reverting Linux AMD GPU TTM memory tweaks...")
+    modprobe_cfg = Path("/etc/modprobe.d/ttm-amdgpu.conf")
+    if modprobe_cfg.exists():
+        run_cmd(["sudo", "rm", "-f", str(modprobe_cfg)], check=False)
+
+    ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    updated_any = False
+
+    sdboot_cfg = Path("/etc/sdboot-manage.conf")
+    if sdboot_cfg.exists():
+        new_txt, changed = _strip_bootloader_ttm_kparams(sdboot_cfg.read_text(errors="ignore"))
+        if changed:
+            _write_root_file_with_backup(sdboot_cfg, new_txt, ts)
+            if shutil.which("sdboot-manage"):
+                run_cmd(["sudo", "sdboot-manage", "gen"], check=False)
+            updated_any = True
+
+    limine_cfg = Path("/etc/default/limine")
+    if limine_cfg.exists():
+        new_txt, changed = _strip_bootloader_ttm_kparams(limine_cfg.read_text(errors="ignore"))
+        if changed:
+            _write_root_file_with_backup(limine_cfg, new_txt, ts)
+            if shutil.which("limine-update"):
+                run_cmd(["sudo", "limine-update"], check=False)
+            updated_any = True
+
+    grub_cfg = Path("/etc/default/grub")
+    if grub_cfg.exists():
+        new_txt, changed = _strip_bootloader_ttm_kparams(grub_cfg.read_text(errors="ignore"))
+        if changed:
+            _write_root_file_with_backup(grub_cfg, new_txt, ts)
+            if shutil.which("update-grub"):
+                run_cmd(["sudo", "update-grub"], check=False)
+            elif shutil.which("grub-mkconfig"):
+                grub_out = "/boot/grub2/grub.cfg" if (not Path("/boot/grub/grub.cfg").exists() and Path("/boot/grub2/grub.cfg").exists()) else "/boot/grub/grub.cfg"
+                run_cmd(["sudo", "grub-mkconfig", "-o", grub_out], check=False)
+            updated_any = True
+
+    if updated_any or not modprobe_cfg.exists():
+        if shutil.which("mkinitcpio"):
+            run_cmd(["sudo", "mkinitcpio", "-P"], check=False)
+        elif shutil.which("update-initramfs"):
+            run_cmd(["sudo", "update-initramfs", "-u"], check=False)
+        elif shutil.which("dracut"):
+            run_cmd(["sudo", "dracut", "--regenerate-all", "--force"], check=False)
+
+    print("  AMD TTM tweaks reverted (reboot to restore kernel default TTM limits).")
+
+
+def _write_root_file_with_backup(dest: Path, content: str, ts: str) -> None:
+    if dest.exists():
+        run_cmd(["sudo", "cp", str(dest), f"{dest}.bak.{ts}"])
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".tmp", encoding="utf-8") as tf:
+        tf.write(content)
+        tmp_path = tf.name
+    try:
+        run_cmd(["sudo", "cp", tmp_path, str(dest)])
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
+
+
+def show_linux_amd_ttm_diagnostics() -> None:
+    print("\n==> Current RAM & AMD TTM Page Pool Diagnostics")
+    run_cmd(["free", "-h"], check=False)
+    diag_script = (
+        'if [ -r /sys/kernel/debug/ttm/page_pool ]; then '
+        '  echo "--- /sys/kernel/debug/ttm/page_pool ---"; '
+        '  cat /sys/kernel/debug/ttm/page_pool; '
+        'else '
+        '  echo "  Note: /sys/kernel/debug/ttm/page_pool is not readable (debugfs not mounted)."; '
+        '  grep -E "MemAvailable|Cached|Slab|Shmem|GPU" /proc/meminfo || true; '
+        'fi'
+    )
+    print("  $ sudo cat /sys/kernel/debug/ttm/page_pool")
+    subprocess.run(["sudo", "bash", "-c", diag_script])
+
+
+def cap_and_drain_linux_amd_ttm_pool(target_pool_pages: int = TTM_POOL_TARGET_PAGES) -> bool:
+    """Caps live ttm.page_pool_size (default 4 GiB) and drains parked GPU pages back to MemFree without reboot."""
+    if platform.system().lower() != "linux":
+        return False
+
+    print(f"\n==> Capping live TTM page_pool_size to {_pages_to_gib(target_pool_pages)} ({target_pool_pages} pages) & draining pool...")
+    print("  RAM before drain:")
+    run_cmd(["free", "-h"], check=False)
+
+    drain_script = f"""
+if [ -e /sys/module/ttm/parameters/page_pool_size ]; then
+  if printf '%s\\n' {target_pool_pages} > /sys/module/ttm/parameters/page_pool_size 2>/dev/null; then
+    echo "  Live /sys/module/ttm/parameters/page_pool_size set to {target_pool_pages}."
+  else
+    echo "  Warning: Could not write /sys/module/ttm/parameters/page_pool_size (persistent fix will apply on reboot)."
+  fi
+fi
+
+if [ -r /sys/kernel/debug/ttm/page_pool ]; then
+  echo "  TTM pool before shrink:"
+  tail -n 3 /sys/kernel/debug/ttm/page_pool || true
+fi
+
+if [ -r /sys/kernel/debug/ttm/page_pool_shrink ]; then
+  steps=0
+  for i in $(seq 1 5000); do
+    out=$(cat /sys/kernel/debug/ttm/page_pool_shrink 2>/dev/null | tr -d '[:space:]' || true)
+    steps=$((steps + 1))
+    [ -z "$out" ] && break
+    [ "${{out%%/*}}" = "0" ] || [ "${{out#*/}}" = "0" ] && break
+  done
+  echo "  TTM shrinker finished in $steps step(s)."
+  if [ -r /sys/kernel/debug/ttm/page_pool ]; then
+    echo "  TTM pool after shrink:"
+    tail -n 3 /sys/kernel/debug/ttm/page_pool || true
+  fi
+else
+  echo "  Note: /sys/kernel/debug/ttm/page_pool_shrink is not readable (debugfs may not be mounted)."
+  echo "  Fallback check (/proc/meminfo):"
+  grep -E 'MemAvailable|Cached|Slab|Shmem|GPU' /proc/meminfo || true
+fi
+"""
+    print(f"  $ echo {target_pool_pages} | sudo tee /sys/module/ttm/parameters/page_pool_size && drain /sys/kernel/debug/ttm/page_pool_shrink")
+    res = subprocess.run(["sudo", "bash", "-c", drain_script])
+    print("  RAM after drain:")
+    run_cmd(["free", "-h"], check=False)
+    return res.returncode == 0
+
+
+def configure_linux_amd_ttm_104gb(ram_gb: float, from_setup: bool = False) -> None:
+    if platform.system().lower() != "linux":
+        print("  ttm.pages_limit applies only to Linux AMD GPUs.")
+        return
+
+    target_gib = get_amd_ttm_target_gib(ram_gb)
+    target_mib = target_gib * 1024
+    target_pages = target_gib * 1024 * 256
+    target_pool_pages = min(TTM_POOL_TARGET_PAGES, target_pages)
+
+    current_pages = get_current_ttm_pages()
+    current_pool_pages = get_current_ttm_pool_pages()
+    persistent_needs_update, has_oversized_pool_cfg, findings = _inspect_ttm_persistent_configs(
+        target_pages, target_pool_pages, target_mib
+    )
+
+    limit_ok = (current_pages is not None and current_pages >= target_pages)
+    pool_oversized_live = (current_pool_pages is not None and current_pool_pages > target_pool_pages)
+
+    print(f"\n==> Linux AMD Unified Memory (ttm.pages_limit & page_pool_size)")
+    print(
+        f"    pages_limit    : {_pages_to_gib(current_pages)}"
+        f"{f' ({current_pages} pages)' if current_pages is not None else ''}"
+        f" -> Target: {target_gib} GiB ({target_pages} pages)"
+    )
+    print(
+        f"    page_pool_size : {_pages_to_gib(current_pool_pages)}"
+        f"{f' ({current_pool_pages} pages)' if current_pool_pages is not None else ''}"
+        f" -> Target: {_pages_to_gib(target_pool_pages)} ({target_pool_pages} pages)"
+    )
+
+    if pool_oversized_live or has_oversized_pool_cfg:
+        print("\n  [ISSUE DETECTED] TTM page_pool_size is set too high!")
+        print("    ttm.pages_limit controls max GPU allocation (keep at 104 GiB), while")
+        print("    ttm.page_pool_size only caches ALREADY-FREED GPU pages hidden from MemAvailable.")
+        print("    Keeping page_pool_size at 4 GiB (1048576 pages) prevents freed models from leaving RAM stuck.")
+
+    if findings:
+        print("  Persistent config findings:")
+        for item in findings:
+            print(f"    - {item}")
+
+    if pool_oversized_live:
+        if prompt_yes_no("\n  Cap live TTM page_pool_size to 4 GiB and drain parked RAM right now (no reboot needed)?", default=True):
+            cap_and_drain_linux_amd_ttm_pool(target_pool_pages)
+            current_pool_pages = get_current_ttm_pool_pages()
+            pool_oversized_live = (current_pool_pages is not None and current_pool_pages > target_pool_pages)
+
+    if limit_ok and not pool_oversized_live and not persistent_needs_update:
+        print("    Already configured cleanly (limit unlocked, TTM pool capped at <= 4 GiB)!")
+        if from_setup:
+            return
+        print("\n  Maintenance actions:")
+        print("    1) Inspect RAM & TTM page pool usage (free -h + debugfs page_pool)")
+        print("    2) Drain TTM page pool now (reclaim any cached GPU pages without reboot)")
+        print("    3) Re-apply persistent modprobe + bootloader + initramfs config")
+        print("    4) Revert / remove AMD TTM tweaks (restore kernel defaults)")
+        print("    0) Back")
+        m_ch = input("  Choose [0-4] (default 0): ").strip() or "0"
+        if m_ch == "1":
+            show_linux_amd_ttm_diagnostics()
+            return
+        elif m_ch == "2":
+            cap_and_drain_linux_amd_ttm_pool(target_pool_pages)
+            return
+        elif m_ch == "4":
+            if prompt_yes_no("  Revert AMD TTM modprobe & bootloader tweaks back to kernel defaults?", default=False):
+                revert_linux_amd_ttm_config()
+            return
+        elif m_ch != "3":
+            return
+
+    print(f"\n==> Writing permanent fix to /etc/modprobe.d/ttm-amdgpu.conf...")
+    modprobe_content = (
+        f"options ttm pages_limit={target_pages} page_pool_size={target_pool_pages}\n"
+        f"options amdgpu gttsize={target_mib}\n"
+    )
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".conf", encoding="utf-8") as tf:
+        tf.write(modprobe_content)
+        tmp_conf = tf.name
+    try:
+        run_cmd(["sudo", "mkdir", "-p", "/etc/modprobe.d"])
+        run_cmd(["sudo", "cp", tmp_conf, "/etc/modprobe.d/ttm-amdgpu.conf"])
+    finally:
+        Path(tmp_conf).unlink(missing_ok=True)
+
+    kparams = f"ttm.pages_limit={target_pages} ttm.page_pool_size={target_pool_pages} amdgpu.gttsize={target_mib}"
+    if prompt_yes_no("  Also update bootloader cmdline + rebuild initramfs (permanent across reboots)?", default=True):
+        ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+        sdboot_cfg = Path("/etc/sdboot-manage.conf")
+        limine_cfg = Path("/etc/default/limine")
+        grub_cfg = Path("/etc/default/grub")
+        updated_any_bootloader = False
+
+        if sdboot_cfg.exists() and shutil.which("sdboot-manage"):
+            new_txt = _update_bootloader_kparams(
+                sdboot_cfg.read_text(errors="ignore"),
+                r'LINUX_OPTIONS=',
+                f'LINUX_OPTIONS="{kparams}"',
+                kparams,
+            )
+            _write_root_file_with_backup(sdboot_cfg, new_txt, ts)
+            run_cmd(["sudo", "sdboot-manage", "gen"])
+            updated_any_bootloader = True
+
+        if limine_cfg.exists() and shutil.which("limine-update"):
+            new_txt = _update_bootloader_kparams(
+                limine_cfg.read_text(errors="ignore"),
+                r'KERNEL_CMDLINE\[default\]\+?=',
+                f'KERNEL_CMDLINE[default]+=" {kparams}"',
+                kparams,
+            )
+            _write_root_file_with_backup(limine_cfg, new_txt, ts)
+            run_cmd(["sudo", "limine-update"])
+            updated_any_bootloader = True
+
+        has_grub_tool = bool(shutil.which("update-grub") or shutil.which("grub-mkconfig"))
+        has_grub_boot = Path("/boot/grub/grub.cfg").exists() or Path("/boot/grub2/grub.cfg").exists()
+        if grub_cfg.exists() and has_grub_tool and (has_grub_boot or not updated_any_bootloader):
+            new_txt = _update_bootloader_kparams(
+                grub_cfg.read_text(errors="ignore"),
+                r'GRUB_CMDLINE_LINUX_DEFAULT=',
+                f'GRUB_CMDLINE_LINUX_DEFAULT="{kparams}"',
+                kparams,
+            )
+            _write_root_file_with_backup(grub_cfg, new_txt, ts)
+            if shutil.which("update-grub"):
+                run_cmd(["sudo", "update-grub"])
+            elif shutil.which("grub-mkconfig"):
+                grub_out = "/boot/grub2/grub.cfg" if (not Path("/boot/grub/grub.cfg").exists() and Path("/boot/grub2/grub.cfg").exists()) else "/boot/grub/grub.cfg"
+                run_cmd(["sudo", "grub-mkconfig", "-o", grub_out])
+            updated_any_bootloader = True
+
+        if not updated_any_bootloader:
+            print(f"  Note: No supported bootloader config detected automatically.")
+            print(f"  Add these kernel parameters manually to your bootloader: {kparams}")
+
+        if shutil.which("mkinitcpio"):
+            run_cmd(["sudo", "mkinitcpio", "-P"], check=False)
+        elif shutil.which("update-initramfs"):
+            run_cmd(["sudo", "update-initramfs", "-u"], check=False)
+        elif shutil.which("dracut"):
+            run_cmd(["sudo", "dracut", "--regenerate-all", "--force"], check=False)
+
+    if not limit_ok:
+        print(f"  Reboot when ready for the new {target_gib} GiB ttm.pages_limit (with 4 GiB pool cap) to take effect.")
+    else:
+        print("  Permanent config updated (pages_limit kept at target, page_pool_size capped at 4 GiB).")
+
+
+# ==============================================================================
+# Live Catalogs & Curated Packs
+# ==============================================================================
+
+def fetch_latest_ollama_models_live(query: str = "", sort_by: str = "last_updated") -> List[Dict]:
+    try:
+        params = {"sort_by": sort_by, "order": "desc", "limit": "20"}
+        if query:
+            params["search"] = query
+        data = http_get_json("https://ollamadb.dev/api/v1/models?" + urllib.parse.urlencode(params), timeout=12)
+        return [
+            {
+                "name": m.get("model_identifier") or m.get("model_name"),
+                "labels": m.get("labels") or [],
+                "cap": m.get("capability") or "",
+                "desc": (m.get("description") or "").replace("\n", " ")[:85],
+            }
+            for m in data.get("models", []) if (m.get("model_identifier") or m.get("model_name"))
+        ]
+    except Exception:
+        qs = f"?o=newest&q={urllib.parse.quote(query)}" if query else "?o=newest"
+        raw = http_get_text(f"https://ollama.com/search{qs}", timeout=15)
+        seen = []
+        for m in re.findall(r'href="/library/([a-zA-Z0-9._-]+)"', raw):
+            if m not in seen:
+                seen.append(m)
+        return [{"name": m, "labels": [], "cap": "", "desc": "From ollama.com/search"} for m in seen[:20]]
+
+
+def fetch_hf_gguf_repos(query: str = "", sort: str = "trendingScore") -> List[Dict]:
+    params = {"filter": "gguf", "sort": sort, "direction": "-1", "limit": "20"}
+    if query:
+        params["search"] = query
+    data = http_get_json("https://huggingface.co/api/models?" + urllib.parse.urlencode(params), timeout=15)
+    return [{"repo": d["id"], "downloads": d.get("downloads", 0), "modified": (d.get("lastModified") or "")[:10]} for d in data if d.get("id")]
+
+
+def get_curated_packs(ram_gb: float, backend: str, hw_profile: Optional[Dict] = None) -> List[Tuple[str, List[Dict]]]:
+    """Returns curated model packs matched to the system's detected memory/VRAM tier, with a dynamic [Recommended] tag."""
+    hw = hw_profile or {}
+    eff_mem = float(hw.get("effective_mem_gb", ram_gb) or ram_gb)
+    budget = max(eff_mem, ram_gb) if hw.get("is_unified", False) else eff_mem
+
+    raw_packs: List[Tuple[int, str, List[Dict]]] = [
+        (0, "Ultra-Light / Edge Pack (~4.5 GB) — >=8 GiB RAM or CPU-only", [
+            {"ollama": "qwen2.5-coder:3b", "hf": "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF", "quant": "Q4_K_M", "alias": "qwen2.5-coder-3b"},
+            {"ollama": "gemma3:4b", "hf": "unsloth/gemma-3-4b-it-GGUF", "quant": "Q4_K_M", "alias": "gemma3-4b"},
+        ])
+    ]
+    if ram_gb >= 12:
+        raw_packs.append((12, "Starter Local Pack (~10 GB) — >=16 GiB RAM", [
+            {"ollama": "gemma4:12b", "hf": "unsloth/gemma-4-12B-it-GGUF", "quant": "Q4_K_M", "alias": "gemma4-12b"},
+            {"ollama": "qwen3.5:9b", "hf": "unsloth/Qwen3.5-9B-GGUF", "quant": "Q4_K_M", "alias": "qwen3.5-9b"},
+        ]))
+    if ram_gb >= 28:
+        raw_packs.append((28, "Midrange Coding Pack (~36 GB) — >=32 GiB RAM", [
+            {"ollama": "qwen3.6:35b", "hf": "unsloth/Qwen3.6-35B-A3B-GGUF", "quant": "UD-Q4_K_XL", "alias": "qwen3.6-35b"},
+            {"ollama": "qwen3.8:27b", "hf": "unsloth/Qwen3.8-27B-GGUF", "quant": "Q4_K_M", "alias": "qwen3.8-27b"},
+        ]))
+    if ram_gb >= 60:
+        raw_packs.append((60, "High-RAM MoE Frontier Pack (~133 GB) — >=64 GiB RAM", [
+            {"ollama": "flint:40b", "hf": None, "quant": "Q4_K_M", "alias": "flint-40b"},
+            {"ollama": "qwen3-coder-next", "hf": "unsloth/Qwen3-Coder-Next-GGUF", "quant": "UD-Q4_K_XL", "alias": "qwen3-coder-next"},
+            {"ollama": "qwen3.6:35b", "hf": "unsloth/Qwen3.6-35B-A3B-GGUF", "quant": "UD-Q4_K_XL", "alias": "qwen3.6-35b"},
+            {"ollama": "gemma4:26b", "hf": "unsloth/gemma-4-26B-A4B-it-GGUF", "quant": "Q4_K_M", "alias": "gemma4-26b"},
+        ]))
+        raw_packs.append((61, "NVIDIA Nemotron Local Pack (~98 GB) — >=64 GiB RAM", [
+            {"ollama": "nemotron-3.5-lightning:30b", "hf": "unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF", "quant": "Q4_K_M", "alias": "nemotron-3.5-lightning-30b"},
+            {"ollama": "nemotron-cascade-2:30b", "hf": None, "quant": "Q4_K_M", "alias": "nemotron-cascade-2-30b"},
+            {"ollama": "nemotron3:33b", "hf": "unsloth/NVIDIA-Nemotron-3-Nano-Omni-30B-A3B-Reasoning-GGUF", "quant": "Q4_K_M", "alias": "nemotron3-omni-33b"},
+            {"ollama": "nemotron-3.5-bolt", "hf": "unsloth/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-GGUF", "quant": "Q2_K", "alias": "nemotron-3.5-bolt"},
+        ]))
+    if ram_gb >= 110:
+        raw_packs.append((110, "Flagship 120B Pack (~150 GB) — >=120 GiB RAM", [
+            {"ollama": "nemotron-3.5-super:120b", "hf": "unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF", "quant": "Q4_K_M", "alias": "nemotron-3.5-super-120b"},
+            {"ollama": "gpt-oss:120b", "hf": "unsloth/gpt-oss-120b-GGUF", "quant": "Q4_K_M", "alias": "gpt-oss-120b"},
+        ]))
+
+    # Pick the best matching tier for the detected hardware budget
+    rec_tier = 0
+    if budget >= 56 and ram_gb >= 60:
+        rec_tier = 60
+    elif budget >= 24 and ram_gb >= 28:
+        rec_tier = 28
+    elif budget >= 11 and ram_gb >= 12:
+        rec_tier = 12
+
+    packs: List[Tuple[str, List[Dict]]] = []
+    for tier, label, items in raw_packs:
+        tag = " [Recommended]" if tier == rec_tier else ""
+        packs.append((f"{label}{tag}", items))
+    return packs
+
+
+# ==============================================================================
+# Interactive Menus
+# ==============================================================================
+
+def menu_install_stack(
+    sys_info: Dict[str, str],
+    ram_gb: float,
+    gpu_vendor: str,
+    state: Dict,
+    hw_profile: Optional[Dict] = None,
+) -> None:
+    hw = hw_profile or detect_hardware_profile(sys_info, ram_gb, gpu_vendor)
+    rec = recommend_hardware_defaults(ram_gb, gpu_vendor, hw)
+
+    print("\n--- Install & Set Up Stack (Existing Components Will Be Updated, Not Duplicated) ---")
+    print(f"  Detected Hardware: {hw['gpu_label']} | {ram_gb} GiB RAM | Recommended ctx: {rec['ctx_size']}")
+    print("1) Choose Inference Engine(s):")
+    print("  1) Ollama only (easiest service, auto-discover in OpenCode)")
+    print("  2) llama.cpp (llama-server) only (lowest overhead, custom GGUF & high-VRAM/unified tuning)")
+    print("  3) Both Ollama + llama.cpp (shared 0-duplicate model files!) [Recommended]")
+    b_ch = input("Select [1-3] (default 3): ").strip() or "3"
+    backend = {"1": "ollama", "2": "llamacpp", "3": "both"}.get(b_ch, "both")
+    default_provider = "llama.cpp" if backend == "llamacpp" else "ollama"
+
+    print("\n2) Choose OpenCode Interface:")
+    print("  1) OpenCode CLI (terminal)")
+    print("  2) OpenCode Desktop (GUI)")
+    print("  3) Both CLI + Desktop GUI [Recommended]")
+    u_ch = input("Select [1-3] (default 3): ").strip() or "3"
+    ui = {"1": "cli", "2": "gui", "3": "both"}.get(u_ch, "both")
+
+    ctx_input = input(f"\nContext length in tokens [Enter for hardware-recommended {rec['ctx_size']}]: ").strip()
+    ctx_size = int(ctx_input) if (ctx_input.isdigit() and int(ctx_input) >= 2048) else rec["ctx_size"]
+    kv_type = (
+        "f16"
+        if (rec["offer_f16_kv"] and prompt_yes_no("Use unquantized f16 KV cache (best quality for >=128 GiB RAM)?", default=True))
+        else rec["kv_type"]
+    )
+    local_only = prompt_yes_no("Lock OpenCode to local models only (hide built-in cloud models)?", default=False)
+    auto_unload = prompt_yes_no("Auto-unload models from GPU/RAM immediately when OpenCode exits?", default=True)
+    ollama_keep_alive = state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE)
+
+    state.update({
+        "backend": backend,
+        "default_provider": default_provider,
+        "ui": ui,
+        "ctx_size": ctx_size,
+        "kv_type": kv_type,
+        "local_only": local_only,
+        "auto_unload_on_exit": auto_unload,
+        "ollama_keep_alive": ollama_keep_alive,
+    })
+    save_state(state)
+
+    installs = detect_component_installs(sys_info)
+
+    if sys_info["os"] == "linux" and gpu_vendor == "amd" and ram_gb >= 16 and hw.get("is_unified", False):
+        target_gib = get_amd_ttm_target_gib(ram_gb)
+        if prompt_yes_no(f"\nConfigure Linux AMD unified GPU memory (up to {target_gib} GiB ttm.pages_limit, 4 GiB TTM pool cap)?", default=True):
+            configure_linux_amd_ttm_104gb(ram_gb, from_setup=True)
+
+    if backend in ("ollama", "both"):
+        install_or_update_ollama(sys_info, gpu_vendor, installs["ollama"], ctx_size=ctx_size, kv_type=kv_type, keep_alive=ollama_keep_alive)
+        ensure_ollama_running(sys_info)
+
+    if backend in ("llamacpp", "both"):
+        install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"], hw_profile=hw)
+
+    if ui in ("cli", "both"):
+        install_or_update_opencode_cli(sys_info, installs["opencode_cli"])
+    if ui in ("gui", "both"):
+        install_or_update_opencode_desktop(sys_info, installs["opencode_desktop"])
+
+    packs = get_curated_packs(ram_gb, backend, hw_profile=hw)
+    rec_idx = next((idx for idx, (lbl, _) in enumerate(packs, 1) if "[Recommended]" in lbl), 1)
+    print(f"\n3) Select Free Frontier Model Pack (RAM: {ram_gb} GiB, {hw['gpu_label']} — skips already-downloaded models):")
+    for i, (label, items) in enumerate(packs, 1):
+        names = ", ".join(x["ollama"] or x["alias"] for x in items)
+        print(f"  {i}) {label}\n       {names}")
+    print(f"  {len(packs) + 1}) Skip downloading models now")
+    p_ch = input(f"Select [1-{len(packs) + 1}] (default {rec_idx}): ").strip() or str(rec_idx)
+
+    if p_ch.isdigit() and 1 <= int(p_ch) <= len(packs):
+        for item in packs[int(p_ch) - 1][1]:
+            if backend == "llamacpp" and not item["hf"]:
+                print(f"  Skipping {item['ollama']} (Ollama-only tag; no HF repo mapping).")
+                continue
+            download_and_link_model(
+                sys_info, backend,
+                ollama_tag=item["ollama"],
+                hf_repo=item["hf"] if backend == "llamacpp" else None,
+                hf_quant=item["quant"],
+                alias=item["alias"],
+            )
+
+    if backend in ("llamacpp", "both"):
+        sync_shared_models_between_engines(backend)
+        installs = detect_component_installs(sys_info)
+        configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+
+    sync_opencode_v2_config(
+        backend=backend,
+        ctx_limit=ctx_size,
+        local_only=local_only,
+        default_provider=default_provider,
+    )
+    if auto_unload:
+        print("\n==> Enabling OpenCode exit auto-unload watcher...")
+        install_and_start_opencode_reaper(sys_info)
+    else:
+        stop_and_remove_opencode_reaper(sys_info, delete_files=False)
+
+    audit_and_cleanup_duplicates(sys_info, backend)
+    print("\nSetup complete!")
+
+
+def menu_switch_engine(sys_info: Dict[str, str], gpu_vendor: str, installs: Dict[str, List[Dict]], state: Dict) -> None:
+    ctx_size = state.get("ctx_size", 131072)
+    kv_type = state.get("kv_type", "q8_0")
+    local_only = state.get("local_only", False)
+    reaper_active = opencode_reaper_running(sys_info)
+    loaded_ol = [m.get("name", "") for m in get_loaded_ollama_models() if m.get("name")]
+    loaded_lc = get_loaded_llamacpp_models()
+    loaded_parts = []
+    if loaded_ol:
+        loaded_parts.append(f"Ollama({', '.join(loaded_ol)})")
+    if loaded_lc:
+        loaded_parts.append(f"llama.cpp({', '.join(loaded_lc)})")
+    loaded_str = ", ".join(loaded_parts) if loaded_parts else "None (idle)"
+    cur_ka = get_configured_ollama_keep_alive(sys_info) or state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE)
+
+    print("\n--- Switch Active Engine / Manage Services ---")
+    print(f"  Current backend : {state.get('backend', 'both')} | Default OpenCode provider: {state.get('default_provider', 'ollama')}")
+    print(f"  Service status  : Ollama {'UP' if ollama_api_up() else 'DOWN'} (:{OLLAMA_PORT}) | llama-server {'UP' if llama_server_up() else 'DOWN'} (:{LLAMA_PORT})")
+    print(f"  Loaded in VRAM  : {loaded_str}")
+    print(f"  Auto-Unload     : {'ACTIVE (releases models when OpenCode exits)' if reaper_active else 'OFF'} | Ollama keep_alive: {cur_ka}")
+    print("-" * 68)
+    print("  1) Switch to Ollama ONLY (stops llama-server, frees VRAM, syncs OpenCode)")
+    print("  2) Switch to llama.cpp ONLY (links Ollama GGUFs, stops Ollama, starts llama-server, syncs OpenCode)")
+    print("  3) Run BOTH Ollama + llama.cpp (shared models, switch models live inside OpenCode)")
+    print("  4) Change OpenCode Default Provider only (Ollama <-> llama.cpp, keep services running)")
+    print("  5) Unload All Loaded Models from GPU/RAM NOW (keeps engines running)")
+    print(f"  6) {'Disable' if reaper_active else 'Enable'} Auto-Unload on OpenCode Exit / Set Ollama Keep-Alive")
+    print("  7) Stop BOTH Services")
+    print("  0) Back")
+    s_ch = input("  Choose [0-7]: ").strip()
+
+    if s_ch == "0":
+        return
+
+    elif s_ch == "1":
+        if not installs["ollama"]:
+            print("  Ollama is not installed yet. Install it via Option 1 first.")
+            return
+        print("\n==> Switching to Ollama ONLY...")
+        stop_llama_server(sys_info)
+        if not ensure_ollama_running(sys_info):
+            print("  Warning: Ollama did not respond on :11434.")
+        state["backend"] = "ollama"
+        state["default_provider"] = "ollama"
+        save_state(state)
+        sync_opencode_v2_config(backend="ollama", ctx_limit=ctx_size, local_only=local_only, default_provider="ollama")
+        print("  Switched to Ollama ONLY.")
+
+    elif s_ch == "2":
+        if not installs["llamacpp"]:
+            print("  llama.cpp (llama-server) is not installed yet. Install it via Option 1 first.")
+            return
+        print("\n==> Switching to llama.cpp (llama-server) ONLY...")
+        # Link any Ollama blobs into ~/llama-models BEFORE stopping Ollama
+        sync_shared_models_between_engines("llamacpp")
+        stop_ollama(sys_info)
+        configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+        state["backend"] = "llamacpp"
+        state["default_provider"] = "llama.cpp"
+        save_state(state)
+        sync_opencode_v2_config(backend="llamacpp", ctx_limit=ctx_size, local_only=local_only, default_provider="llama.cpp")
+        print("  Switched to llama.cpp ONLY.")
+
+    elif s_ch == "3":
+        if not installs["ollama"] or not installs["llamacpp"]:
+            print("  Both Ollama and llama.cpp must be installed to run Both. Run Option 1 first.")
+            return
+        print("\n==> Enabling BOTH Ollama + llama.cpp (shared GGUF store)...")
+        ensure_ollama_running(sys_info)
+        sync_shared_models_between_engines("both")
+        configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+        dp = input("  Default provider in OpenCode? [1] Ollama  [2] llama.cpp (default 1): ").strip()
+        default_provider = "llama.cpp" if dp == "2" else "ollama"
+        state["backend"] = "both"
+        state["default_provider"] = default_provider
+        save_state(state)
+        sync_opencode_v2_config(backend="both", ctx_limit=ctx_size, local_only=local_only, default_provider=default_provider)
+        print(f"  Both engines running! Default OpenCode provider: {default_provider}.")
+        print("  Tip: Inside OpenCode, use /models to switch between Ollama and llama.cpp models anytime.")
+
+    elif s_ch == "4":
+        dp = input("  Set OpenCode default provider to [1] Ollama or [2] llama.cpp: ").strip()
+        if dp not in ("1", "2"):
+            return
+        default_provider = "ollama" if dp == "1" else "llama.cpp"
+        if default_provider == "ollama" and not installs["ollama"]:
+            print("  Ollama is not installed yet. Install it via Option 1 first.")
+            return
+        if default_provider == "llama.cpp" and not installs["llamacpp"]:
+            print("  llama.cpp (llama-server) is not installed yet. Install it via Option 1 first.")
+            return
+        if default_provider == "ollama" and not ollama_api_up():
+            ensure_ollama_running(sys_info)
+        if default_provider == "llama.cpp" and not llama_server_up():
+            sync_shared_models_between_engines("both" if installs["ollama"] else "llamacpp")
+            configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+        cur_backend = state.get("backend", "both")
+        if cur_backend == "ollama" and default_provider == "llama.cpp":
+            cur_backend = "both"
+        elif cur_backend == "llamacpp" and default_provider == "ollama":
+            cur_backend = "both"
+        state["backend"] = cur_backend
+        state["default_provider"] = default_provider
+        save_state(state)
+        sync_opencode_v2_config(backend=cur_backend, ctx_limit=ctx_size, local_only=local_only, default_provider=default_provider)
+
+    elif s_ch == "5":
+        unload_all_loaded_models(sys_info, gpu_vendor, installs, state)
+
+    elif s_ch == "6":
+        if reaper_active:
+            print("\n==> Disabling OpenCode exit auto-unload watcher...")
+            stop_and_remove_opencode_reaper(sys_info, delete_files=False)
+            state["auto_unload_on_exit"] = False
+            save_state(state)
+            print("  Auto-unload watcher disabled.")
+        else:
+            print("\n==> Enabling OpenCode exit auto-unload watcher...")
+            install_and_start_opencode_reaper(sys_info)
+            state["auto_unload_on_exit"] = True
+            save_state(state)
+            if installs["ollama"]:
+                new_ka = input(f"  Ollama idle fallback keep-alive (e.g. 5m, 2m, 0) [Enter to use {DEFAULT_OLLAMA_KEEP_ALIVE}]: ").strip() or DEFAULT_OLLAMA_KEEP_ALIVE
+                state["ollama_keep_alive"] = new_ka
+                save_state(state)
+                if new_ka != cur_ka:
+                    configure_ollama_env(sys_info, gpu_vendor, ctx_size=ctx_size, kv_type=kv_type, keep_alive=new_ka)
+            if loaded_ol or loaded_lc:
+                if prompt_yes_no("  Also unload currently loaded model(s) right now?", default=True):
+                    unload_all_loaded_models(sys_info, gpu_vendor, installs, state)
+
+    elif s_ch == "7":
+        print("\n==> Stopping both Ollama and llama-server...")
+        stop_llama_server(sys_info)
+        stop_ollama(sys_info)
+        print("  Both services stopped.")
+
+
+def menu_update_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict) -> None:
+    backend = state.get("backend", "both")
+    ctx_size = state.get("ctx_size", 131072)
+    kv_type = state.get("kv_type", "q8_0")
+    default_provider = state.get("default_provider", "ollama")
+    ollama_keep_alive = state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE)
+
+    while True:
+        installs = detect_component_installs(sys_info)
+        print("\n--- Update Stack In-Place (Never Installs Duplicate Copies) ---")
+        print("  1) Update ENTIRE Stack (all installed components + resync shared models)")
+        print("  2) Update OpenCode CLI only")
+        print("  3) Update OpenCode Desktop (GUI) only")
+        print("  4) Update Ollama only")
+        print("  5) Update llama.cpp (llama-server) only")
+        print("  6) Update / Refresh installed model weights")
+        print("  0) Back")
+        ch = input("Select [0-6]: ").strip()
+
+        if ch == "0":
+            return
+        elif ch == "1":
+            if installs["ollama"] or backend in ("ollama", "both"):
+                install_or_update_ollama(sys_info, gpu_vendor, installs["ollama"], ctx_size=ctx_size, kv_type=kv_type, keep_alive=ollama_keep_alive)
+            if installs["llamacpp"] or backend in ("llamacpp", "both"):
+                install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"])
+                sync_shared_models_between_engines(backend)
+                if backend in ("llamacpp", "both"):
+                    configure_and_start_llama_server(sys_info, detect_component_installs(sys_info)["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+            if installs["opencode_cli"]:
+                install_or_update_opencode_cli(sys_info, installs["opencode_cli"])
+            if installs["opencode_desktop"]:
+                install_or_update_opencode_desktop(sys_info, installs["opencode_desktop"])
+            sync_opencode_v2_config(
+                backend=backend,
+                ctx_limit=ctx_size,
+                local_only=state.get("local_only", False),
+                default_provider=default_provider,
+            )
+            if state.get("auto_unload_on_exit", True):
+                install_and_start_opencode_reaper(sys_info)
+            print("\nEntire stack updated!")
+        elif ch == "2":
+            install_or_update_opencode_cli(sys_info, installs["opencode_cli"])
+        elif ch == "3":
+            install_or_update_opencode_desktop(sys_info, installs["opencode_desktop"])
+        elif ch == "4":
+            install_or_update_ollama(sys_info, gpu_vendor, installs["ollama"], ctx_size=ctx_size, kv_type=kv_type, keep_alive=ollama_keep_alive)
+        elif ch == "5":
+            install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"])
+            if backend in ("llamacpp", "both"):
+                sync_shared_models_between_engines(backend)
+                configure_and_start_llama_server(sys_info, detect_component_installs(sys_info)["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+                sync_opencode_v2_config(
+                    backend=backend,
+                    ctx_limit=ctx_size,
+                    local_only=state.get("local_only", False),
+                    default_provider=default_provider,
+                )
+        elif ch == "6":
+            ol_models = get_installed_ollama_models()
+            if ol_models:
+                ensure_ollama_running(sys_info)
+                for i, m in enumerate(ol_models, 1):
+                    print(f"  {i}) {m}")
+                sel = input("Enter numbers (e.g. 1,2) or 'all': ").strip().lower()
+                targets = ol_models if sel == "all" else [ol_models[int(x) - 1] for x in sel.split(",") if x.strip().isdigit() and 1 <= int(x.strip()) <= len(ol_models)]
+                for m in targets:
+                    if not m.endswith("-cloud") and not m.endswith(":cloud"):
+                        run_cmd(["ollama", "pull", m], check=False)
+                sync_res = sync_shared_models_between_engines(backend)
+                if backend in ("llamacpp", "both") and installs["llamacpp"] and (sync_res["removed_incompatible"] or sync_res["linked"]):
+                    configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+                sync_opencode_v2_config(
+                    backend=backend,
+                    ctx_limit=ctx_size,
+                    local_only=state.get("local_only", False),
+                    default_provider=default_provider,
+                )
+            else:
+                print("  No Ollama models found to refresh.")
+
+
+def menu_download_models(
+    sys_info: Dict[str, str],
+    ram_gb: float,
+    gpu_vendor: str,
+    state: Dict,
+    hw_profile: Optional[Dict] = None,
+) -> None:
+    backend = state.get("backend", "both")
+    ctx_size = state.get("ctx_size", 32768)
+
+    while True:
+        print(f"\n--- Download Latest Models (Active Backend: {backend} | Shared Store) ---")
+        print("  1) Browse NEWEST / TRENDING Ollama models (live internet)")
+        print("  2) Browse TRENDING / NEWEST Hugging Face GGUF weights (live internet)")
+        print("  3) Search Ollama OR Hugging Face by keyword (e.g. Nemotron, Qwen3.6, Gemma)")
+        print("  4) Pull curated hardware-matched Frontier / NVIDIA pack")
+        print("  5) Pull exact model tag or HF repo directly")
+        print("  0) Back")
+        ch = input("Select [0-5]: ").strip()
+
+        if ch == "0":
+            return
+
+        changed = False
+        if ch == "1" or (ch == "3" and input("Search [1] Ollama or [2] Hugging Face GGUFs? (default 2): ").strip() == "1"):
+            if backend == "llamacpp":
+                print("  Tip: You selected llama.cpp-only; use option 2 (Hugging Face GGUFs) or switch backend to 'Both'!")
+                continue
+            q = input("Search keyword (Enter for newest): ").strip() if ch == "3" else ""
+            models = fetch_latest_ollama_models_live(query=q, sort_by="last_updated")
+            for i, m in enumerate(models, 1):
+                print(f"  {i:2d}) {m['name']:<26} [{','.join(m['labels'][:5])}] {m['desc']}")
+            sel = input("\nEnter number(s) to pull (e.g. 1,3) or Enter: ").strip()
+            for part in sel.split(","):
+                if part.strip().isdigit() and 1 <= int(part.strip()) <= len(models):
+                    base = models[int(part.strip()) - 1]["name"]
+                    tag = input(f"  Tag for {base} [Enter for default]: ").strip()
+                    download_and_link_model(sys_info, backend, ollama_tag=f"{base}:{tag}" if tag else base)
+                    changed = True
+
+        elif ch in ("2", "3"):
+            q = input("Search Hugging Face GGUFs (e.g. Nemotron, Qwen3.6, DeepSeek): ").strip() if ch == "3" else ""
+            sort = "lastModified" if (ch == "2" and input("Sort by [1] Trending or [2] Newest? (default 1): ").strip() == "2") else "trendingScore"
+            repos = fetch_hf_gguf_repos(query=q, sort=sort)
+            for i, r in enumerate(repos, 1):
+                print(f"  {i:2d}) {r['repo']:<54} (dl: {r['downloads']:,} | {r['modified']})")
+            pick = input("\nSelect repo number to inspect files (or Enter to cancel): ").strip()
+            if pick.isdigit() and 1 <= int(pick) <= len(repos):
+                repo = repos[int(pick) - 1]["repo"]
+                files = fetch_hf_repo_files(repo)
+                for i, f in enumerate(files[:30], 1):
+                    sz = f"{f['size'] / (1024**3):.2f} GiB" if f.get("size") else "?"
+                    print(f"    {i:2d}) {f['name']}  ({sz})")
+                quant = input("\nEnter quant (e.g. Q4_K_M, UD-Q4_K_XL, Q8_0) [default Q4_K_M]: ").strip() or "Q4_K_M"
+                alias = input("Optional clean model name [Enter for auto]: ").strip() or None
+                download_and_link_model(sys_info, backend, hf_repo=repo, hf_quant=quant, alias=alias)
+                changed = True
+
+        elif ch == "4":
+            packs = get_curated_packs(ram_gb, backend, hw_profile=hw_profile)
+            for i, (label, items) in enumerate(packs, 1):
+                print(f"  {i}) {label}\n       {', '.join(x['ollama'] or x['alias'] for x in items)}")
+            p_ch = input(f"Select pack [1-{len(packs)}]: ").strip()
+            if p_ch.isdigit() and 1 <= int(p_ch) <= len(packs):
+                for item in packs[int(p_ch) - 1][1]:
+                    if backend == "llamacpp" and not item["hf"]:
+                        continue
+                    download_and_link_model(
+                        sys_info, backend,
+                        ollama_tag=item["ollama"],
+                        hf_repo=item["hf"] if backend == "llamacpp" else None,
+                        hf_quant=item["quant"],
+                        alias=item["alias"],
+                    )
+                changed = True
+
+        elif ch == "5":
+            spec = input("Enter Ollama tag (e.g. qwen3-coder-next) OR HF repo (e.g. unsloth/Qwen3-Coder-Next-GGUF): ").strip()
+            if "/" in spec and not spec.startswith("hf.co/"):
+                q = input("Quant [default Q4_K_M]: ").strip() or "Q4_K_M"
+                download_and_link_model(sys_info, backend, hf_repo=spec, hf_quant=q)
+                changed = True
+            elif spec:
+                download_and_link_model(sys_info, backend, ollama_tag=spec)
+                changed = True
+
+        if changed:
+            if backend in ("llamacpp", "both"):
+                sync_shared_models_between_engines(backend)
+                configure_and_start_llama_server(sys_info, detect_component_installs(sys_info)["llamacpp"], ctx_size=ctx_size, kv_type=state.get("kv_type", "q8_0"), gpu_vendor=gpu_vendor)
+            sync_opencode_v2_config(
+                backend=backend,
+                ctx_limit=ctx_size,
+                local_only=state.get("local_only", False),
+                default_provider=state.get("default_provider", "ollama"),
+            )
+
+
+# ==============================================================================
+# Full & Selective AI Stack Uninstaller (Engines, OpenCode, Configs & Models)
+# ==============================================================================
+
+def _dir_size_bytes(path: Path, count_symlinks: bool = False) -> int:
+    """Computes total disk size in bytes under path (ignores symlink targets by default to avoid double-counting)."""
+    if not path.exists():
+        return 0
+    if path.is_file():
+        if path.is_symlink() and not count_symlinks:
+            return 0
+        try:
+            return path.stat().st_size
+        except Exception:
+            return 0
+    total = 0
+    try:
+        for root, _, files in os.walk(path):
+            for fn in files:
+                fp = Path(root) / fn
+                try:
+                    if fp.is_symlink() and not count_symlinks:
+                        continue
+                    total += fp.stat().st_size
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return total
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes >= 1024 ** 3:
+        return f"{num_bytes / (1024 ** 3):.2f} GiB"
+    if num_bytes >= 1024 ** 2:
+        return f"{num_bytes / (1024 ** 2):.1f} MiB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KiB"
+    return f"{num_bytes} B"
+
+
+def _get_opencode_data_dirs(sys_info: Dict[str, str]) -> List[Path]:
+    """Returns all OpenCode config/data/cache directories for the current OS."""
+    os_name = sys_info["os"]
+    dirs: List[Path] = [OPENCODE_CONFIG_DIR]
+    if os_name == "linux":
+        dirs += [
+            Path.home() / ".local" / "share" / "opencode",
+            Path.home() / ".cache" / "opencode",
+        ]
+    elif os_name == "darwin":
+        dirs += [
+            Path.home() / "Library" / "Application Support" / "OpenCode",
+            Path.home() / "Library" / "Caches" / "OpenCode",
+        ]
+    elif os_name == "windows":
+        la_env = os.environ.get("LOCALAPPDATA", "")
+        ap_env = os.environ.get("APPDATA", "")
+        if ap_env:
+            dirs.append(Path(ap_env) / "OpenCode")
+        if la_env:
+            dirs.append(Path(la_env) / "OpenCode" / "cache")
+    return dirs
+
+
+def _get_all_ollama_storage_roots(sys_info: Dict[str, str]) -> List[Path]:
+    """Returns canonical Ollama model/data directories on disk (deduplicated)."""
+    candidates: List[Path] = list(find_ollama_model_stores(prompt_fix_permissions=False))
+    if env_dir := os.environ.get("OLLAMA_MODELS"):
+        candidates.append(Path(env_dir))
+    candidates.append(Path.home() / ".ollama")
+    if sys_info["os"] == "linux":
+        candidates += [Path("/var/lib/ollama"), Path("/usr/share/ollama")]
+    elif sys_info["os"] == "darwin":
+        candidates.append(Path.home() / "Library" / "Application Support" / "Ollama")
+    elif sys_info["os"] == "windows":
+        la_env = os.environ.get("LOCALAPPDATA", "")
+        if la_env:
+            candidates.append(Path(la_env) / "Ollama")
+
+    existing: List[Path] = []
+    seen = set()
+    for c in candidates:
+        try:
+            if c.exists():
+                rp = str(c.resolve())
+                if rp not in seen:
+                    seen.add(rp)
+                    existing.append(c)
+        except Exception:
+            pass
+
+    # Collapse children whose parent root is already in the list (e.g. ~/.ollama/models under ~/.ollama)
+    roots: List[Path] = []
+    resolved_existing = [(p, p.resolve()) for p in existing]
+    for p, rp in resolved_existing:
+        if not any(other_rp != rp and other_rp in rp.parents for _, other_rp in resolved_existing):
+            roots.append(p)
+    return roots
+
+
+def uninstall_ollama_component(sys_info: Dict[str, str], installs: List[Dict]) -> None:
+    """Stops Ollama and removes binaries, packages, services, and environment overrides (preserves models unless requested)."""
+    print("\n==> Removing Ollama (engine, services & env overrides)...")
+    stop_ollama(sys_info)
+    for item in installs:
+        remove_component_installation("ollama", item, sys_info)
+
+    os_name = sys_info["os"]
+    if os_name == "linux":
+        for unit in (
+            Path("/etc/systemd/system/ollama.service.d/override.conf"),
+            Path("/etc/systemd/system/ollama.service"),
+            Path("/etc/systemd/system/ollama.socket"),
+        ):
+            if unit.exists():
+                run_cmd(["sudo", "rm", "-f", str(unit)], check=False)
+        override_dir = Path("/etc/systemd/system/ollama.service.d")
+        if override_dir.exists() and not any(override_dir.iterdir()):
+            run_cmd(["sudo", "rmdir", str(override_dir)], check=False)
+        if shutil.which("systemctl"):
+            run_cmd(["sudo", "systemctl", "daemon-reload"], check=False)
+        for leftover in (Path("/usr/local/bin/ollama"), Path("/usr/local/lib/ollama")):
+            if leftover.exists() or leftover.is_symlink():
+                _safe_remove_path(leftover)
+    elif os_name == "darwin":
+        for k in ("OLLAMA_CONTEXT_LENGTH", "OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_KEEP_ALIVE", "OLLAMA_MAX_LOADED_MODELS"):
+            run_cmd(["launchctl", "unsetenv", k], check=False)
+        if Path("/Applications/Ollama.app").exists():
+            _safe_remove_path(Path("/Applications/Ollama.app"))
+    elif os_name == "windows":
+        for k in ("OLLAMA_CONTEXT_LENGTH", "OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_KEEP_ALIVE", "OLLAMA_MAX_LOADED_MODELS", "OLLAMA_VULKAN", "OLLAMA_IGPU_ENABLE"):
+            run_cmd(["powershell", "-NoProfile", "-Command", f"[Environment]::SetEnvironmentVariable('{k}', $null, 'User')"], check=False)
+        la_env = os.environ.get("LOCALAPPDATA", "")
+        if la_env:
+            prog_dir = Path(la_env) / "Programs" / "Ollama"
+            if prog_dir.exists():
+                _safe_remove_path(prog_dir, require_sudo_if_needed=False)
+
+
+def uninstall_llamacpp_component(sys_info: Dict[str, str], installs: List[Dict]) -> None:
+    """Stops llama-server and removes binaries, packages, and service units (preserves llama-models/ unless requested)."""
+    print("\n==> Removing llama.cpp (llama-server binary & background service)...")
+    stop_llama_server(sys_info)
+
+    os_name = sys_info["os"]
+    if os_name == "linux":
+        unit_path = Path.home() / ".config" / "systemd" / "user" / "llama-server.service"
+        if unit_path.exists():
+            unit_path.unlink(missing_ok=True)
+        if shutil.which("systemctl"):
+            run_cmd(["systemctl", "--user", "daemon-reload"], check=False)
+            run_cmd(["systemctl", "--user", "reset-failed", "llama-server"], check=False)
+    elif os_name == "darwin":
+        plist = Path.home() / "Library" / "LaunchAgents" / "com.opencode.llama-server.plist"
+        if plist.exists():
+            plist.unlink(missing_ok=True)
+    elif os_name == "windows":
+        ps_script = get_llama_models_dir() / "start-llama-server.ps1"
+        if ps_script.exists():
+            ps_script.unlink(missing_ok=True)
+
+    if LLAMA_LOG_FILE.exists():
+        LLAMA_LOG_FILE.unlink(missing_ok=True)
+
+    for item in installs:
+        remove_component_installation("llamacpp", item, sys_info)
+
+    # Clean up any leftover bundled user-local llama.cpp artifacts
+    if os_name != "windows":
+        opt_dir = Path.home() / ".local" / "opt" / "llama.cpp"
+        if opt_dir.exists():
+            _safe_remove_path(opt_dir)
+        for tool in ("llama-server", "llama-cli"):
+            tp = Path.home() / ".local" / "bin" / tool
+            if tp.exists() or tp.is_symlink():
+                _safe_remove_path(tp)
+    else:
+        la_env = os.environ.get("LOCALAPPDATA", "")
+        if la_env:
+            lc_dir = Path(la_env) / "llama.cpp"
+            if lc_dir.exists():
+                _safe_remove_path(lc_dir, require_sudo_if_needed=False)
+
+
+def uninstall_opencode_cli_component(sys_info: Dict[str, str], installs: List[Dict]) -> None:
+    """Removes all detected OpenCode CLI installations."""
+    print("\n==> Removing OpenCode CLI...")
+    for item in installs:
+        remove_component_installation("opencode_cli", item, sys_info)
+    oc_home = Path.home() / ".opencode"
+    if oc_home.exists():
+        _safe_remove_path(oc_home)
+
+
+def uninstall_opencode_desktop_component(sys_info: Dict[str, str], installs: List[Dict]) -> None:
+    """Removes all detected OpenCode Desktop (GUI) installations and desktop entries."""
+    print("\n==> Removing OpenCode Desktop (GUI)...")
+    for item in installs:
+        remove_component_installation("opencode_desktop", item, sys_info)
+    if sys_info["os"] == "linux":
+        desktop_entry = Path.home() / ".local" / "share" / "applications" / "opencode-desktop.desktop"
+        if desktop_entry.exists():
+            _safe_remove_path(desktop_entry)
+
+
+def remove_ollama_model_stores(sys_info: Dict[str, str]) -> None:
+    """Deletes all Ollama model stores (blobs & manifests) safely."""
+    print("\n==> Removing Ollama model stores & downloaded weights...")
+    stop_ollama(sys_info)
+    roots = _get_all_ollama_storage_roots(sys_info)
+    if not roots:
+        print("  No Ollama model directories found.")
+        return
+    for root in roots:
+        sz = _dir_size_bytes(root)
+        print(f"  Deleting {root} ({_format_bytes(sz)})...")
+        _safe_remove_path(root)
+
+
+def remove_llama_models_dir() -> None:
+    """Deletes llama-models/ (symlinks, hardlinks, standalone GGUFs) and any leftover temp download folders."""
+    mdir = get_llama_models_dir()
+    print(f"\n==> Removing {mdir}...")
+    if mdir.exists():
+        sz = _dir_size_bytes(mdir, count_symlinks=False)
+        print(f"  Deleting {mdir} ({_format_bytes(sz)} standalone data + symlinks)...")
+        _safe_remove_path(mdir)
+    else:
+        print(f"  {mdir} does not exist.")
+
+    # Also clean any interrupted HF download temp dirs created by this script (`dl-*`)
+    tmp_root = Path(tempfile.gettempdir())
+    for dl_dir in tmp_root.glob("dl-*"):
+        if dl_dir.is_dir() and any(dl_dir.glob("*.gguf")):
+            print(f"  Cleaning interrupted download temp dir: {dl_dir}")
+            _safe_remove_path(dl_dir, require_sudo_if_needed=False)
+
+
+def remove_opencode_configs_and_cache(sys_info: Dict[str, str], state: Dict) -> None:
+    """Removes OpenCode config, backups, sessions, cache, auto-unload watcher, and Stack Manager state."""
+    print("\n==> Removing OpenCode configs, caches, auto-unload watcher & Stack Manager state...")
+    stop_and_remove_opencode_reaper(sys_info, delete_files=True)
+    for d in _get_opencode_data_dirs(sys_info):
+        if d.exists():
+            print(f"  Deleting {d} ({_format_bytes(_dir_size_bytes(d))})...")
+            _safe_remove_path(d)
+    # Reset in-memory state to clean defaults (do not recreate .stack_manager.json)
+    state.clear()
+    state.update({
+        "backend": "both",
+        "default_provider": "ollama",
+        "ui": "both",
+        "ctx_size": 131072,
+        "kv_type": "q8_0",
+        "local_only": False,
+        "auto_unload_on_exit": True,
+        "ollama_keep_alive": DEFAULT_OLLAMA_KEEP_ALIVE,
+    })
+
+
+def menu_remove_specific_models(sys_info: Dict[str, str], gpu_vendor: str, state: Dict) -> None:
+    """Lets the user delete individual downloaded Ollama models or standalone llama-models folders."""
+    ol_models = get_installed_ollama_models()
+    mdir = get_llama_models_dir()
+    standalone_lc: List[Path] = []
+    if mdir.exists():
+        for entry in sorted(mdir.iterdir()):
+            if entry.is_dir():
+                ggufs = list(entry.glob("*.gguf"))
+                if ggufs and any(not f.is_symlink() for f in ggufs):
+                    standalone_lc.append(entry)
+
+    items: List[Tuple[str, str, object]] = []
+    for m in ol_models:
+        items.append(("ollama", f"[Ollama] {m}", m))
+    for d in standalone_lc:
+        sz = _format_bytes(_dir_size_bytes(d))
+        items.append(("llamacpp", f"[llama-models] {d.name} ({sz})", d))
+
+    if not items:
+        print("\n  No downloaded models found to remove.")
+        return
+
+    print("\n--- Remove Specific Downloaded Models ---")
+    for idx, (_, label, _) in enumerate(items, 1):
+        print(f"  {idx:2d}) {label}")
+    sel = input("\n  Enter number(s) to delete (e.g. 1,3), 'all', or Enter to cancel: ").strip().lower()
+    if not sel:
+        return
+
+    if sel == "all":
+        chosen = items
+    else:
+        chosen = []
+        for part in sel.split(","):
+            if part.strip().isdigit() and 1 <= int(part.strip()) <= len(items):
+                chosen.append(items[int(part.strip()) - 1])
+    if not chosen:
+        return
+
+    print("\n  Models selected for permanent deletion:")
+    for _, label, _ in chosen:
+        print(f"    - {label}")
+    if not prompt_yes_no("  Permanently delete the selected model(s)?", default=False):
+        print("  Cancelled.")
+        return
+
+    ol_removed = False
+    for kind, _, target in chosen:
+        if kind == "ollama":
+            ensure_ollama_running(sys_info)
+            run_cmd(["ollama", "rm", str(target)], check=False)
+            ol_removed = True
+        elif kind == "llamacpp":
+            _safe_remove_path(target)
+
+    backend = state.get("backend", "both")
+    installs = detect_component_installs(sys_info)
+    if backend in ("llamacpp", "both") or ol_removed:
+        sync_shared_models_between_engines(backend)
+        if installs["llamacpp"] and llama_server_up():
+            configure_and_start_llama_server(
+                sys_info,
+                installs["llamacpp"],
+                ctx_size=state.get("ctx_size", 131072),
+                kv_type=state.get("kv_type", "q8_0"),
+                gpu_vendor=gpu_vendor,
+            )
+    if (OPENCODE_CONFIG_DIR / "opencode.json").exists():
+        sync_opencode_v2_config(
+            backend=backend,
+            ctx_limit=state.get("ctx_size", 131072),
+            local_only=state.get("local_only", False),
+            default_provider=state.get("default_provider", "ollama"),
+        )
+    print("  Selected model(s) removed.")
+
+
+def menu_uninstall_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict) -> None:
+    """Provides full AI stack wipe (including models) AND a selective component removal menu."""
+    while True:
+        installs = detect_component_installs(sys_info)
+        ol_roots = _get_all_ollama_storage_roots(sys_info)
+        ol_models_bytes = sum(_dir_size_bytes(r) for r in ol_roots)
+        ol_models_list = get_installed_ollama_models()
+        mdir = get_llama_models_dir()
+        lc_bytes = _dir_size_bytes(mdir, count_symlinks=False)
+        lc_dirs = [d for d in mdir.iterdir() if d.is_dir()] if mdir.exists() else []
+        oc_data_dirs = [d for d in _get_opencode_data_dirs(sys_info) if d.exists()]
+        oc_data_bytes = sum(_dir_size_bytes(d) for d in oc_data_dirs)
+        has_ttm = (sys_info["os"] == "linux" and gpu_vendor == "amd" and _has_linux_amd_ttm_tweaks())
+
+        def _fmt_list(lst: List[Dict]) -> str:
+            if not lst:
+                return "Not installed"
+            return ", ".join(f"{x['path']} [{x['source']}]" for x in lst)
+
+        print("\n" + "=" * 80)
+        print("  Uninstall / Remove AI Stack (Full Wipe OR Selective Components)")
+        print("=" * 80)
+        print("  Detected Components & Storage:")
+        print(f"    - OpenCode CLI     : {_fmt_list(installs['opencode_cli'])}")
+        print(f"    - OpenCode Desktop : {_fmt_list(installs['opencode_desktop'])}")
+        print(f"    - Ollama           : {_fmt_list(installs['ollama'])}")
+        print(f"    - llama.cpp        : {_fmt_list(installs['llamacpp'])}")
+        print(f"    - Ollama Models    : {len(ol_roots)} dir(s), {_format_bytes(ol_models_bytes)} ({len(ol_models_list)} model(s))")
+        print(f"    - llama-models/    : {mdir if mdir.exists() else '(none)'} ({_format_bytes(lc_bytes)}, {len(lc_dirs)} folder(s))")
+        print(f"    - OpenCode Config  : {len(oc_data_dirs)} dir(s), {_format_bytes(oc_data_bytes)}")
+        if sys_info["os"] == "linux" and gpu_vendor == "amd":
+            print(f"    - AMD TTM Tweaks   : {'Configured (/etc/modprobe.d or bootloader)' if has_ttm else 'Not configured'}")
+        print("-" * 80)
+        print("  1) FULLY REMOVE ENTIRE AI STACK (all engines, OpenCode CLI/GUI, configs & ALL models)")
+        print("  2) Choose specific components to remove (selective checklist)")
+        print("  3) Remove specific downloaded models only (keep engines & OpenCode)")
+        print("  0) Back")
+        print("=" * 80)
+
+        ch = input("Select [0-3]: ").strip()
+        if ch == "0":
+            return
+
+        elif ch == "1":
+            total_model_bytes = ol_models_bytes + lc_bytes
+            print("\n  [WARNING] FULL REMOVAL will permanently stop and delete:")
+            print("    - OpenCode CLI & OpenCode Desktop (GUI)")
+            print("    - Ollama engine, system services & environment overrides")
+            print("    - llama.cpp (llama-server / llama-cli) & background services")
+            print(f"    - ALL downloaded AI models ({_format_bytes(total_model_bytes)} across Ollama stores + {mdir})")
+            print(f"    - ALL OpenCode configs, sessions, caches & Stack Manager state ({_format_bytes(oc_data_bytes)})")
+            revert_ttm = False
+            if has_ttm:
+                revert_ttm = prompt_yes_no("  Also revert Linux AMD GPU TTM memory tweaks (/etc/modprobe.d + bootloader)?", default=True)
+                if revert_ttm:
+                    print("    - Linux AMD GPU TTM modprobe/bootloader tweaks (will restore kernel defaults)")
+
+            confirm = input("\n  Type 'REMOVE ALL' to permanently delete the entire AI stack (or Enter to cancel): ").strip()
+            if confirm != "REMOVE ALL":
+                print("  Full removal cancelled.")
+                continue
+
+            uninstall_llamacpp_component(sys_info, installs["llamacpp"])
+            uninstall_ollama_component(sys_info, installs["ollama"])
+            uninstall_opencode_cli_component(sys_info, installs["opencode_cli"])
+            uninstall_opencode_desktop_component(sys_info, installs["opencode_desktop"])
+            remove_ollama_model_stores(sys_info)
+            remove_llama_models_dir()
+            remove_opencode_configs_and_cache(sys_info, state)
+            if revert_ttm:
+                revert_linux_amd_ttm_config()
+
+            print("\n  Full AI stack removal complete! Your system is clean.")
+            return
+
+        elif ch == "2":
+            options: List[Tuple[str, str]] = [
+                ("opencode_cli", f"OpenCode CLI ({'installed' if installs['opencode_cli'] else 'not found'})"),
+                ("opencode_desktop", f"OpenCode Desktop GUI ({'installed' if installs['opencode_desktop'] else 'not found'})"),
+                ("ollama", f"Ollama engine & service ({'installed' if installs['ollama'] else 'not found'})"),
+                ("llamacpp", f"llama.cpp / llama-server & service ({'installed' if installs['llamacpp'] else 'not found'})"),
+                ("ollama_models", f"Ollama downloaded models ({_format_bytes(ol_models_bytes)}, {len(ol_models_list)} model(s))"),
+                ("llama_models", f"llama-models/ directory ({_format_bytes(lc_bytes)}, {len(lc_dirs)} folder(s))"),
+                ("opencode_config", f"OpenCode config, sessions, cache & manager state ({_format_bytes(oc_data_bytes)})"),
+            ]
+            if sys_info["os"] == "linux" and gpu_vendor == "amd":
+                options.append(("amd_ttm", f"Linux AMD GPU TTM memory tweaks ({'configured' if has_ttm else 'not found'})"))
+
+            print("\n--- Select Components to Remove ---")
+            for idx, (_, label) in enumerate(options, 1):
+                print(f"  {idx}) {label}")
+            sel = input("\n  Enter numbers to remove (e.g. 2,4,6), 'all', or Enter to cancel: ").strip().lower()
+            if not sel:
+                continue
+
+            if sel == "all":
+                selected_keys = [k for k, _ in options]
+            else:
+                selected_keys = []
+                for part in sel.split(","):
+                    if part.strip().isdigit() and 1 <= int(part.strip()) <= len(options):
+                        k = options[int(part.strip()) - 1][0]
+                        if k not in selected_keys:
+                            selected_keys.append(k)
+            if not selected_keys:
+                continue
+
+            # Warn if removing Ollama models while keeping llama.cpp (shared symlinks!)
+            if "ollama_models" in selected_keys and "llama_models" not in selected_keys and mdir.exists():
+                has_symlinks = any(f.is_symlink() for f in mdir.rglob("*.gguf"))
+                if has_symlinks:
+                    print("\n  [NOTE] Some models in llama-models/ are zero-copy symlinks into Ollama blobs.")
+                    print("         Deleting Ollama models will make those symlinks dangling (they will be auto-cleaned).")
+
+            print("\n  Selected for removal:")
+            opt_map = dict(options)
+            for k in selected_keys:
+                print(f"    - {opt_map[k]}")
+            if not prompt_yes_no("  Proceed with removing the selected component(s)?", default=False):
+                print("  Cancelled.")
+                continue
+
+            if "llamacpp" in selected_keys:
+                uninstall_llamacpp_component(sys_info, installs["llamacpp"])
+            if "ollama" in selected_keys:
+                uninstall_ollama_component(sys_info, installs["ollama"])
+            if "opencode_cli" in selected_keys:
+                uninstall_opencode_cli_component(sys_info, installs["opencode_cli"])
+            if "opencode_desktop" in selected_keys:
+                uninstall_opencode_desktop_component(sys_info, installs["opencode_desktop"])
+            if "ollama_models" in selected_keys:
+                remove_ollama_model_stores(sys_info)
+            if "llama_models" in selected_keys:
+                remove_llama_models_dir()
+            if "opencode_config" in selected_keys:
+                remove_opencode_configs_and_cache(sys_info, state)
+            if "amd_ttm" in selected_keys:
+                revert_linux_amd_ttm_config()
+
+            # Post-removal reconciliation so remaining components stay consistent & working
+            if "opencode_config" not in selected_keys:
+                remaining = detect_component_installs(sys_info)
+                has_ol = bool(remaining["ollama"])
+                has_lc = bool(remaining["llamacpp"])
+                has_oc = bool(remaining["opencode_cli"] or remaining["opencode_desktop"])
+
+                if ("ollama_models" in selected_keys or "ollama" in selected_keys) and has_lc and "llama_models" not in selected_keys:
+                    sync_shared_models_between_engines("llamacpp")
+                    if llama_server_up():
+                        configure_and_start_llama_server(
+                            sys_info,
+                            remaining["llamacpp"],
+                            ctx_size=state.get("ctx_size", 131072),
+                            kv_type=state.get("kv_type", "q8_0"),
+                            gpu_vendor=gpu_vendor,
+                        )
+
+                if has_oc and (has_ol or has_lc):
+                    new_backend = "both" if (has_ol and has_lc and state.get("backend") == "both") else ("ollama" if has_ol and not has_lc else ("llamacpp" if has_lc and not has_ol else state.get("backend", "both")))
+                    new_dp = state.get("default_provider", "ollama")
+                    if new_backend == "ollama":
+                        new_dp = "ollama"
+                    elif new_backend == "llamacpp":
+                        new_dp = "llama.cpp"
+                    state["backend"] = new_backend
+                    state["default_provider"] = new_dp
+                    save_state(state)
+                    sync_opencode_v2_config(
+                        backend=new_backend,
+                        ctx_limit=state.get("ctx_size", 131072),
+                        local_only=state.get("local_only", False),
+                        default_provider=new_dp,
+                    )
+
+                if not has_oc or (not has_ol and not has_lc):
+                    stop_and_remove_opencode_reaper(sys_info, delete_files=True)
+
+            print("\n  Selected component removal complete!")
+
+        elif ch == "3":
+            menu_remove_specific_models(sys_info, gpu_vendor, state)
+
+
+# ==============================================================================
+# Main Loop
+# ==============================================================================
+
+def main() -> None:
+    sys_info = detect_os()
+    ram_gb = get_ram_gb()
+    gpu_vendor = detect_gpu_vendor(sys_info)
+    hw_profile = detect_hardware_profile(sys_info, ram_gb, gpu_vendor)
+    hw_rec = recommend_hardware_defaults(ram_gb, gpu_vendor, hw_profile)
+    state = load_state(default_ctx=hw_rec["ctx_size"], default_kv=hw_rec["kv_type"])
+
+    while True:
+        installs = detect_component_installs(sys_info)
+        disk_gb = get_free_disk_gb()
+        ttm_pages = get_current_ttm_pages()
+        ttm_pool_pages = get_current_ttm_pool_pages()
+        ttm_str = ""
+        target_gib_hint = get_amd_ttm_target_gib(ram_gb)
+        if ttm_pages is not None and gpu_vendor == "amd":
+            ttm_str = f" | AMD GTT: {_pages_to_gib(ttm_pages)}"
+            target_pages_hint = target_gib_hint * 1024 * 256
+            target_pool_hint = min(TTM_POOL_TARGET_PAGES, target_pages_hint)
+            _, has_oversized_cfg, _ = _inspect_ttm_persistent_configs(
+                target_pages_hint, target_pool_hint, target_gib_hint * 1024
+            )
+            if ttm_pool_pages is not None:
+                if ttm_pool_pages > target_pool_hint:
+                    pool_tag = " [HOARDING RAM! Fix via #7]"
+                elif has_oversized_cfg:
+                    pool_tag = " [BOOT CONFIG POOL TOO HIGH! Fix via #7]"
+                else:
+                    pool_tag = ""
+                ttm_str += f" (Pool: {_pages_to_gib(ttm_pool_pages)}{pool_tag})"
+            elif has_oversized_cfg:
+                ttm_str += " [BOOT CONFIG POOL TOO HIGH! Fix via #7]"
+
+        def fmt_inst(key: str, cmd_name: str) -> str:
+            lst = installs[key]
+            if not lst:
+                return "Not installed"
+            dup_tag = f" [DUPLICATES: {len(lst)}!]" if len(lst) > 1 else ""
+            ver = get_tool_version(cmd_name, lst) if key != "opencode_desktop" else f"Installed ({lst[0]['source']})"
+            return f"{ver}{dup_tag}"
+
+        ol_up = ollama_api_up()
+        lc_up = llama_server_up()
+        reaper_up = opencode_reaper_running(sys_info)
+        cur_backend = state.get("backend", "both")
+        ol_warn = " [Fix via #8]" if (not ol_up and cur_backend in ("ollama", "both") and installs["ollama"]) else ""
+        lc_warn = " [Fix via #8]" if (not lc_up and cur_backend in ("llamacpp", "both") and installs["llamacpp"]) else ""
+        loaded_ol = [m.get("name", "") for m in get_loaded_ollama_models() if m.get("name")] if ol_up else []
+        loaded_lc = get_loaded_llamacpp_models() if lc_up else []
+        loaded_summary = []
+        if loaded_ol:
+            loaded_summary.append(f"Ollama: {', '.join(loaded_ol)}")
+        if loaded_lc:
+            loaded_summary.append(f"llama.cpp: {', '.join(loaded_lc)}")
+        reaper_str = "Active (on OpenCode exit)" if reaper_up else ("Inactive [Enable via #6]" if (installs["ollama"] or installs["llamacpp"]) else "Inactive")
+        if loaded_summary:
+            reaper_str += f" | Loaded: {' / '.join(loaded_summary)}"
+
+        print("\n" + "=" * 80)
+        print("  AI Coding Stack Manager (OpenCode CLI/GUI + Ollama / llama.cpp Shared)")
+        print("=" * 80)
+        print(f"  System   : {sys_info['os']} ({sys_info['distro']}, {sys_info['arch']}) | GPU: {hw_profile['gpu_label']}")
+        print(f"  Hardware : {ram_gb} GiB RAM | {hw_profile['cpu_threads']} CPU threads | {disk_gb} GiB free{ttm_str}")
+        print(f"  Backend  : {cur_backend} (default: {state.get('default_provider', 'ollama')}, ctx: {state.get('ctx_size', hw_rec['ctx_size'])}) | CLI: {fmt_inst('opencode_cli', 'opencode')}")
+        print(f"  GUI      : {fmt_inst('opencode_desktop', 'opencode-desktop')}")
+        print(f"  Ollama   : {fmt_inst('ollama', 'ollama')} ({'UP' if ol_up else 'DOWN'} :{OLLAMA_PORT}{ol_warn})")
+        print(f"  llama.cpp: {fmt_inst('llamacpp', 'llama-server')} ({'UP' if lc_up else 'DOWN'} :{LLAMA_PORT}{lc_warn})")
+        print(f"  Memory   : Auto-Unload {reaper_str}")
+        print("-" * 80)
+        print("  1) Install / Setup Stack (Choose Ollama, llama.cpp, or Both + CLI/GUI)")
+        print("  2) Update Stack In-Place (Entire Stack OR Individual Component)")
+        print("  3) Download Latest Frontier Models (Shared Once Across Engines)")
+        print("  4) Audit & Clean Up Duplicate Components / Duplicate Model Weights")
+        print("  5) Re-Link Shared Models & Sync OpenCode Config (opencode.json)")
+        print("  6) Switch Engine / Manage Services / Unload Models & Auto-Unload")
+        if sys_info["os"] == "linux" and gpu_vendor == "amd":
+            print(f"  7) Linux AMD GPU Memory ({target_gib_hint} GiB ttm.pages_limit + 4 GiB Pool Cap / Live Drain)")
+        print("  8) Diagnose & Repair OpenCode Connection (Fix ECONNREFUSED + Live Test)")
+        print("  9) Uninstall / Remove AI Stack (Full Wipe OR Selective Components & Models)")
+        print("  0) Exit")
+        print("=" * 80)
+
+        ch = input("Select an option: ").strip()
+        try:
+            if ch == "0":
+                print("Goodbye!")
+                break
+            elif ch == "1":
+                menu_install_stack(sys_info, ram_gb, gpu_vendor, state, hw_profile=hw_profile)
+            elif ch == "2":
+                menu_update_stack(sys_info, gpu_vendor, state)
+            elif ch == "3":
+                menu_download_models(sys_info, ram_gb, gpu_vendor, state, hw_profile=hw_profile)
+            elif ch == "4":
+                audit_and_cleanup_duplicates(sys_info, state.get("backend", "both"))
+            elif ch == "5":
+                backend = state.get("backend", "both")
+                if backend in ("ollama", "both") and installs["ollama"] and not ol_up:
+                    ensure_ollama_running(sys_info)
+                sync_shared_models_between_engines(backend)
+                if backend in ("llamacpp", "both") and installs["llamacpp"]:
+                    configure_and_start_llama_server(
+                        sys_info,
+                        installs["llamacpp"],
+                        ctx_size=state.get("ctx_size", hw_rec["ctx_size"]),
+                        kv_type=state.get("kv_type", hw_rec["kv_type"]),
+                        gpu_vendor=gpu_vendor,
+                    )
+                chosen_provider, _ = sync_opencode_v2_config(
+                    backend=backend,
+                    ctx_limit=state.get("ctx_size", hw_rec["ctx_size"]),
+                    local_only=state.get("local_only", False),
+                    default_provider=state.get("default_provider", "ollama"),
+                )
+                if chosen_provider != state.get("default_provider"):
+                    state["default_provider"] = chosen_provider
+                    save_state(state)
+                if state.get("auto_unload_on_exit", True) and not opencode_reaper_running(sys_info):
+                    install_and_start_opencode_reaper(sys_info)
+            elif ch == "6":
+                menu_switch_engine(sys_info, gpu_vendor, installs, state)
+            elif ch == "7" and sys_info["os"] == "linux" and gpu_vendor == "amd":
+                configure_linux_amd_ttm_104gb(ram_gb)
+            elif ch == "8":
+                diagnose_and_repair_connection(sys_info, gpu_vendor, installs, state)
+            elif ch == "9":
+                menu_uninstall_stack(sys_info, gpu_vendor, state)
+            else:
+                print("Invalid choice.")
+        except Exception as exc:
+            print(f"\n[ERROR] {exc}")
+            input("Press Enter to continue...")
+
+
+if __name__ == "__main__":
+    main()
