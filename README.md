@@ -1,52 +1,112 @@
-# AI Coding Stack Manager (`ai_stack_manager.py`)
+# Local AI Coding Stack Manager
 
-A zero-dependency, single-file Python 3.8+ CLI manager for installing, updating, tuning, troubleshooting, and cleanly removing a complete **local AI coding stack** across **Linux, macOS, and Windows**:
+Set up your own **free, 100% private AI coding assistant** directly on your computer — no monthly subscriptions, no cloud accounts, and no complicated configuration required.
 
-- **Frontends:** [OpenCode](https://github.com/anomalyco/opencode) v2 CLI and/or Desktop GUI
-- **Inference Engines:** [Ollama](https://ollama.com/) and/or [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server` router mode)
-- **Storage Sharing:** Zero-duplication shared GGUF storage across Ollama and `llama-server` via symlinks/hardlinks
-- **Memory Hygiene:** Automatic model unloading from GPU/RAM seconds after you exit OpenCode (while keeping both servers listening), plus on-demand model unloading
-- **Hardware Adaptation:** Automatically detects OS, CPU architecture (`x64` / `arm64`), GPU vendor (`nvidia`, `amd`, `apple_silicon`, `intel`, or `cpu`), VRAM vs. unified memory, ROCm presence, and system RAM (8 GiB to 128+ GiB) to pick safe context sizes, KV cache quantization, binaries, and model packs
+Works automatically on **Windows, macOS, and Linux** across **NVIDIA, AMD, Apple Silicon (M1–M4), Intel, and CPU-only** PCs.
 
-> **Zero pip dependencies:** Uses only the Python 3.8+ standard library.
+- **1-Click Express Setup:** Automatically detects your PC's graphics card, memory, and operating system, then installs and tunes everything safely for you.
+- **Zero Technical Jargon Required:** Double-click a launcher (`Start-AI-Stack-Manager.bat` on Windows, `Start-AI-Stack-Manager.command` on Mac, or `./start-ai-stack-manager.sh` on Linux) and press **1 -> Enter**.
+- **Automatic Memory Cleanup:** Automatically frees your GPU/RAM seconds after you close the AI app so your computer stays fast for games, browsing, and work.
+- **No Wasted Disk Space:** Shares AI model files once between engines without duplicating gigabytes of data.
+- **Zero Python Dependencies:** Single-file Python 3.8+ standard-library tool — nothing extra to `pip install`.
 
 ---
 
-## Table of Contents
+## Quick Start (3 Easy Steps)
 
-1. [Key Features](#key-features)
+### Step 1 — Download this folder
+Click the green **`<> Code`** button at the top of this page and choose **Download ZIP** (then unzip it), **or** open a terminal and run:
+```bash
+git clone https://github.com/weronedatabase-tech/Install-AI-Stack.git
+cd Install-AI-Stack
+```
+
+### Step 2 — Launch the Manager
+| Your Operating System | Easiest Way (Double-Click / 1-Line) |
+| :--- | :--- |
+| **Windows 10 / 11** | Double-click **`Start-AI-Stack-Manager.bat`** *(automatically checks for Python and offers to install it for you if missing!)* |
+| **macOS (Apple Silicon & Intel)** | Double-click **`Start-AI-Stack-Manager.command`** *(if macOS asks for permission, right-click -> Open)* |
+| **Linux** | Open a terminal in this folder and run **`./start-ai-stack-manager.sh`** *(or `python3 ai_stack_manager.py`)* |
+
+> **Prefer a 1-line download without cloning?**
+> - **macOS / Linux:** `curl -fsSL https://raw.githubusercontent.com/weronedatabase-tech/Install-AI-Stack/main/ai_stack_manager.py -o ai_stack_manager.py && python3 ai_stack_manager.py`
+> - **Windows (PowerShell):** `Invoke-WebRequest -Uri "https://raw.githubusercontent.com/weronedatabase-tech/Install-AI-Stack/main/ai_stack_manager.py" -OutFile "ai_stack_manager.py"; python .\ai_stack_manager.py`
+
+### Step 3 — Press `1` for Express Setup
+1. Choose **Option `1` (Quick Setup / Install AI Stack)**.
+2. Press **Enter** to pick **Express Setup [Recommended for Beginners]**.
+3. Confirm once — the manager automatically installs:
+   - **OpenCode** (both the visual Desktop App and terminal app `opencode`)
+   - **Ollama + llama.cpp** (the behind-the-scenes AI engines tuned for your exact GPU/CPU)
+   - **Starter AI Models** matched to your PC's memory (with automatic disk-space checking)
+   - **Automatic Memory Cleanup** so RAM/VRAM is freed whenever you close OpenCode
+
+### How to Start Using Your AI After Setup
+- **Desktop App:** Open your Start Menu / Applications / App Launcher and search for **OpenCode**.
+- **Terminal:** Open any project folder in a terminal and type `opencode`.
+- **Switch Models Anytime:** Type `/models` inside OpenCode to switch between your downloaded AI models.
+
+---
+
+## Frequently Asked Questions (For Beginners)
+
+- **Is it really free and private?**
+  Yes! After the initial download, everything runs 100% locally on your own computer. Your code and prompts never leave your PC, and there are no subscription fees.
+- **What kind of computer do I need?**
+  Any PC with **8 GB of RAM or more** works! The manager inspects your PC and automatically recommends models that fit smoothly (fast compact 3B–4B models on everyday laptops, smart 12B–14B models on gaming PCs, and huge 30B–120B models on high-RAM Macs/workstations).
+- **Will this slow down my PC when I'm not using AI?**
+  No. The built-in **Auto-Unload** helper clears AI models out of your memory automatically a few seconds after you close OpenCode.
+- **Something isn't connecting — what do I do?**
+  Re-open the manager and press **`8` (Fix Connection Issues)** — it automatically checks everything, repairs permissions/configs, restarts stopped engines, and runs a quick live test.
+- **Can I uninstall everything cleanly if I change my mind?**
+  Yes! Press **`9` (Uninstall / Remove AI Stack)** to cleanly remove either individual models/components or the entire stack in one step.
+
+---
+
+## Quick CLI Shortcuts
+
+You can also pass simple flags directly to `ai_stack_manager.py`:
+
+```bash
+python3 ai_stack_manager.py --express   # Jump straight into 1-Click Express Setup
+python3 ai_stack_manager.py --status    # Show plain-English PC & AI stack status
+python3 ai_stack_manager.py --doctor    # Run automatic connection check & repair
+python3 ai_stack_manager.py --start     # Start AI engines
+python3 ai_stack_manager.py --stop      # Stop AI engines to free memory
+python3 ai_stack_manager.py --help      # Show all CLI flags
+```
+
+---
+
+## Table of Contents (Full Guide & Technical Reference)
+
+1. [Interactive Menu Guide](#interactive-menu-guide)
 2. [Hardware Auto-Adaptation](#hardware-auto-adaptation)
-3. [Quick Start by Operating System](#quick-start-by-operating-system)
-   - [Linux (Terminal / Bash / Zsh)](#linux-terminal--bash--zsh)
-   - [macOS (Terminal / Zsh)](#macos-terminal--zsh)
-   - [Windows (PowerShell)](#windows-powershell)
-   - [Windows (Command Prompt / CMD)](#windows-command-prompt--cmd)
-4. [Interactive Menu Guide](#interactive-menu-guide)
-5. [How Automatic Model Unloading Works](#how-automatic-model-unloading-works)
-6. [Complete Function Reference (All 109 Functions)](#complete-function-reference-all-109-functions)
-   - [1. State, Paths & Hardware Detection](#1-state-paths--hardware-detection)
-   - [2. Shell, Prompt & HTTP Utilities](#2-shell-prompt--http-utilities)
-   - [3. Component Detection, Deduplication & Safe Removal](#3-component-detection-deduplication--safe-removal)
-   - [4. Ollama Service & Environment Management](#4-ollama-service--environment-management)
-   - [5. llama.cpp (`llama-server`) Installation & Startup](#5-llamacpp-llama-server-installation--startup)
-   - [6. Connection Diagnostics, Smoke Tests & Auto-Repair](#6-connection-diagnostics-smoke-tests--auto-repair)
-   - [7. Model Memory Unloading & OpenCode Exit Watcher](#7-model-memory-unloading--opencode-exit-watcher)
-   - [8. OpenCode CLI, Desktop GUI & v2 Config Sync](#8-opencode-cli-desktop-gui--v2-config-sync)
-   - [9. GGUF Validation, Zero-Copy Model Sharing & Downloads](#9-gguf-validation-zero-copy-model-sharing--downloads)
-   - [10. Linux AMD Unified Memory (TTM) Tuning](#10-linux-amd-unified-memory-ttm-tuning)
-   - [11. Live Catalogs, Interactive Menus & Uninstaller](#11-live-catalogs-interactive-menus--uninstaller)
-7. [Files, Services & Log Locations](#files-services--log-locations)
-8. [Troubleshooting](#troubleshooting)
+3. [Detailed Setup Notes by OS](#detailed-setup-notes-by-os)
+4. [How Automatic Model Unloading Works](#how-automatic-model-unloading-works)
+5. [Files, Services & Log Locations](#files-services--log-locations)
+6. [Troubleshooting](#troubleshooting)
+7. [Complete Function Reference (Technical)](#complete-function-reference-technical)
 
 ---
 
-## Key Features
+## Interactive Menu Guide
 
-- **In-Place Updates & Duplicate Prevention:** Detects existing installations across `pacman`, `apt`/`dpkg`, `rpm`, `brew`, `winget`, `npm`, `scoop`, `~/.local`, `~/.opencode`, `/usr/local`, and AppImages/App bundles, updating them in-place instead of installing duplicates.
-- **Zero-Copy Shared Models:** Downloads weights once and shares compatible GGUF blobs between Ollama and `llama-server` without doubling disk usage.
-- **Pure-Python GGUF Compatibility Inspector:** Reads GGUF v2/v3 headers before symlinking Ollama blobs into `llama-models/`, automatically skipping Ollama-only monolithic multimodal blobs that would otherwise trigger `done_getting_tensors: wrong number of tensors` HTTP 500 crashes in `llama-server`.
-- **Automatic Model Unload on Exit:** Installs a lightweight background watcher (`unload-on-exit.py`) that detects when your last interactive OpenCode CLI or Desktop window closes and unloads active models from Ollama and `llama-server` while keeping the server sockets open (preventing `ECONNREFUSED` on next launch).
-- **Full & Selective Uninstaller:** Remove the entire AI stack (including all downloaded models and configs) in one confirmation, remove individual components via a checklist, or delete specific models while keeping engines intact.
+When launched, the dashboard shows your PC's rating, detected hardware, free disk space, live engine status, and a plain-English menu:
+
+| Option | Action | What It Does |
+| :---: | :--- | :--- |
+| **1** | **Quick Setup / Install AI Stack** | Choose **1-Click Express Setup** (recommended for beginners) or **Custom / Advanced Setup** (choose engines, UI, context size, KV cache, local-only lock, and models). Checks internet & disk space automatically. |
+| **2** | **Check for Updates** | Safely updates the entire stack or any single component (OpenCode CLI, Desktop App, Ollama, `llama.cpp`, or models) in-place without creating duplicates. |
+| **3** | **Download More AI Models** | Browse newest/trending Ollama models or Hugging Face GGUFs live, search by keyword, pull curated hardware-matched packs (with disk-space check), or pull exact tags/repos. |
+| **4** | **Clean Up Duplicates & Free Disk Space** | Finds and removes duplicate binary installations, broken/incompatible links, incomplete downloads, and duplicate model weights. |
+| **5** | **Refresh & Sync Models with OpenCode** | Links compatible models between Ollama and `llama-server`, refreshes `~/.config/opencode/opencode.json`, and ensures Auto-Unload is active. |
+| **6** | **Start / Stop Engines & Free Memory** | Switch live between Ollama-only, `llama.cpp`-only, or Both; change default provider; **unload all models from VRAM/RAM immediately**; toggle Auto-Unload; or stop engines. |
+| **7** | **PC Hardware Info & Auto-Tuning** *(all PCs)* | Shows all detected GPUs, VRAM/unified memory, active accelerator (`CUDA`/`ROCm`/`Vulkan`/`Metal`/`SYCL`/`CPU`), driver warnings, and lets you re-apply hardware-recommended settings in one click. On Linux AMD unified APUs, also manages dynamic `ttm.pages_limit` + `4 GiB` pool cap & live drain; on NVIDIA shows `nvidia-smi` telemetry; on Apple Silicon shows Metal wired memory guidance. |
+| **8** | **Fix Connection Issues (Auto-Repair)** | Automatically diagnoses and repairs `ECONNREFUSED`, cleans incompatible monolithic multimodal links, fixes permissions, runs live smoke tests, offers hardware-safe recovery, and verifies Auto-Unload. |
+| **9** | **Uninstall / Remove AI Stack** | Full wipe (`REMOVE ALL` confirmation, including all models and optional AMD TTM revert), selective component removal checklist, or individual model deletion. |
+| **h** | **Beginner’s Guide & Plain-English Help** | Built-in plain-English glossary explaining OpenCode, Ollama, llama.cpp, models, context length, and Auto-Unload. |
+| **0** | **Exit** | Exits the manager cleanly (`Ctrl+C` also cancels/exits safely without tracebacks). |
 
 ---
 
@@ -56,175 +116,78 @@ On every launch, `ai_stack_manager.py` inspects your machine and tailors package
 
 | Hardware Dimension | How the Script Adapts |
 | :--- | :--- |
-| **NVIDIA GPU** (Linux / Windows) | Verified via `nvidia-smi -L` (and PCI GPU classes / DRM vendor `0x10de`). Reads total VRAM via `nvidia-smi`. Installs `ollama-cuda` / `ggml-cuda` (Arch) or CUDA 13/12 prebuilt `llama.cpp` releases, enables `-ngl 99` + Flash Attention. |
-| **AMD GPU / APU** (Linux / Windows / macOS) | Detected via GPU PCI classes / DRM vendor `0x1002` (never falsely triggered by AMD CPUs). Distinguishes discrete VRAM vs. AMD unified-memory APUs. Checks `/opt/rocm` & `rocminfo` to choose ROCm vs. out-of-the-box Vulkan builds. Passes `--no-mmproj-offload` to prevent ROCm multimodal crashes. On Linux AMD systems, offers dynamic `ttm.pages_limit` unlocking with a safe `4 GiB` `ttm.page_pool_size` cap + live pool draining. |
-| **Apple Silicon** (macOS `arm64`) | Detected as `apple_silicon` with unified memory (`~75%` RAM budget). Uses Homebrew / native Metal builds with `-ngl 99` + Flash Attention and LaunchAgents for background services. |
-| **Intel GPU / Arc** (Linux / Windows / macOS) | Detected via GPU PCI classes / DRM vendor `0x8086` / `Win32_VideoController`. Selects Vulkan or SYCL backends (`ggml-sycl` -> `ggml-vulkan` -> `ggml-blas` fallback on Arch; Vulkan/SYCL prebuilt archives elsewhere). |
-| **CPU-Only / Headless / ARM64** | Falls back cleanly to `cpu`. Selects pure CPU builds (no broken GPU driver dependencies), passes `-ngl 0` to `llama-server`, disables GPU-specific offload flags, and recommends the Ultra-Light model pack. |
+| **Multi-GPU / Hybrid PCs** | Enumerates all real GPUs across OSes (filtering out virtual display adapters like Microsoft Basic Display, VMware, Virtio, QXL) and automatically selects the highest-capability primary accelerator (e.g., discrete NVIDIA/AMD/Intel Arc over integrated iGPU). Detects hardware changes across runs via a saved hardware fingerprint. |
+| **NVIDIA GPU** (Linux / Windows) | Verified via `nvidia-smi` (including standard Windows install paths) with 64-bit Windows registry VRAM fallback. Sums multi-GPU VRAM, parses max driver CUDA version (choosing CUDA 13 vs. CUDA 12 prebuilt `llama.cpp` builds safely, plus companion `cudart` DLLs on Windows when CUDA Toolkit isn't installed), installs `ollama-cuda` / `ggml-cuda` / `llama.cpp-cuda`, enables `-ngl 999` + Flash Attention + `--fit on` (on `< 48 GiB` dGPUs), and warns if an NVIDIA PCI GPU lacks a loaded driver. |
+| **AMD GPU / APU** (Linux / Windows / macOS) | Detected via GPU PCI classes (word-boundary matched), vendor-filtered DRM `0x1002`, and 64-bit Windows registry VRAM (avoiding the 4 GiB `AdapterRAM` overflow). Accurately separates discrete AMD GPUs (RX / Radeon Pro / Instinct) from AMD unified-memory APUs (even with 8–64 GiB BIOS UMA carve-outs). Uses ROCm when installed (`ollama-rocm`, `ggml-hip`, ROCm builds) or out-of-the-box Vulkan otherwise, passes `--no-mmproj-offload`, and offers dynamic Linux AMD APU `ttm.pages_limit` + `4 GiB` pool cap & live drain. |
+| **Apple Silicon & Intel Macs** (macOS) | Detects exact Apple Silicon chip (`M1`/`M2`/`M3`/`M4` via `SPHardwareDataType`) as unified memory (`~75%` RAM budget) with Metal acceleration, Homebrew/native `arm64` builds, LaunchAgents, and `iogpu.wired_limit_mb` inspection/guidance. On Intel Macs, parses discrete/integrated GPU VRAM from `SPDisplaysDataType`. |
+| **Intel GPU / Arc** (Linux / Windows / macOS) | Detected via vendor-filtered DRM `0x8086`, `lspci`, and 64-bit Windows registry VRAM. Distinguishes discrete Intel Arc (`A`/`B`-series) GPUs from integrated Iris/UHD/Arc iGPUs. Selects SYCL when oneAPI is installed, or out-of-the-box Vulkan (`ollama-vulkan` + `vulkan-intel`, `ggml-vulkan`/`llama.cpp-vulkan`, Vulkan prebuilts). |
+| **CPU-Only / Headless / ARM64** | Falls back cleanly to `cpu` on headless servers, VMs, or non-GPU PCs (`x64` & `arm64`). Selects pure CPU builds, sets `-ngl 0`, pins `-t` to physical CPU cores, disables Flash Attention and quantized KV cache (`f16` KV cache — preventing `llama-server` V-cache crashes without Flash Attention), and recommends the Ultra-Light pack. |
 
 ### Memory-Adaptive Context & Model Pack Scaling
 
-Context defaults use **dedicated VRAM** on discrete GPUs (preventing KV-cache OOMs) and **system RAM** on unified-memory or CPU-only machines:
+Context defaults and `[Recommended]` model packs use **dedicated VRAM** on discrete GPUs (ensuring fast 100% GPU inference without accidental CPU spillover or KV-cache OOMs) and **system RAM** on unified-memory or CPU-only machines:
 
 | Effective Memory Tier | Default Context (`ctx_size`) | Default KV Cache | Recommended Model Pack |
 | :--- | :---: | :---: | :--- |
-| `< 10 GiB` (8 GiB RAM / 6–8 GiB VRAM) | `8,192` | `q8_0` | Ultra-Light / Edge Pack (~4.5 GB) |
-| `10 – 15 GiB` | `16,384` | `q8_0` | Starter Local Pack (~10 GB) |
-| `16 – 23 GiB` | `32,768` | `q8_0` | Starter Local Pack (~10 GB) |
-| `24 – 47 GiB` | `65,536` | `q8_0` | Midrange Coding Pack (~36 GB) |
-| `48 – 95 GiB` | `65,536` (`131,072` unified) | `q8_0` | High-RAM MoE Frontier Pack (~133 GB) |
+| `< 6 GiB` | `4,096` | `q8_0` (GPU) / `f16` (CPU) | Ultra-Light / Edge Pack (~4.5 GB) |
+| `6 – 9.9 GiB` (8 GiB VRAM / RAM) | `8,192` | `q8_0` (GPU) / `f16` (CPU) | Ultra-Light / Edge Pack (~4.5 GB) |
+| `10 – 15.9 GiB` (12 GiB VRAM / 16 GiB RAM) | `16,384` | `q8_0` (GPU) / `f16` (CPU) | Starter Local Pack (~10 GB) |
+| `16 – 27.9 GiB` (16–24 GiB VRAM / RAM) | `32,768` | `q8_0` (GPU) / `f16` (CPU) | Enthusiast GPU Coding Pack (~16 GB) |
+| `28 – 59.9 GiB` (32–48 GiB VRAM / RAM) | `65,536` | `q8_0` (GPU) / `f16` (CPU) | Midrange Coding Pack (~36 GB) |
+| `60 – 95.9 GiB` | `65,536` (`131,072` unified) | `q8_0` | High-RAM MoE Frontier Pack (~133 GB) |
 | `>= 96 GiB` (`>= 110 GiB` RAM) | `131,072` | `f16` (prompted) / `q8_0` | High-RAM MoE / Flagship 120B Pack |
 
 You can override the recommended context length during **Option 1 (Setup)** at any time.
 
 ---
 
-## Quick Start by Operating System
+## Detailed Setup Notes by OS
 
 ### Prerequisites
 
-- **Python 3.8 or newer** (`python3 --version` or `python --version`)
+- **Python 3.8 or newer** (`python3 --version` or `python --version`) — the Windows & macOS launchers can help install it automatically if missing
 - Internet access for downloading engines and models (after setup, inference runs 100% locally)
 - Administrator / `sudo` access when installing system packages, Ollama systemd overrides, or Linux kernel TTM settings
-
----
 
 ### Linux (Terminal / Bash / Zsh)
 
 Supported distributions: **Arch / CachyOS / Manjaro / EndeavourOS**, **Debian / Ubuntu / Pop!_OS / Mint**, **Fedora / RHEL / Rocky / Alma**, **openSUSE**, and generic Linux (`x64` & `arm64`).
 
-1. **Check Python 3:**
-   ```bash
-   python3 --version
-   ```
-   *(If missing: `sudo apt install python3` on Debian/Ubuntu, `sudo pacman -S python` on Arch, or `sudo dnf install python3` on Fedora.)*
+```bash
+git clone https://github.com/weronedatabase-tech/Install-AI-Stack.git
+cd Install-AI-Stack
+./start-ai-stack-manager.sh
+```
+*(Do **not** run the whole script with `sudo` — run as your normal user so user-level configs in `~/.config/opencode` and `systemd --user` services belong to your account. The manager prompts for `sudo` only on specific system-level steps.)*
 
-2. **Clone the repository (or download the single script):**
-   ```bash
-   git clone https://github.com/<your-username>/<your-repo>.git
-   cd <your-repo>
-   ```
-   Or download directly with `curl`:
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/<your-username>/<your-repo>/main/ai_stack_manager.py -o ai_stack_manager.py
-   ```
+If `opencode` or `llama-server` isn't recognized in a new terminal, add this to `~/.bashrc` or `~/.zshrc`:
+```bash
+export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
+```
 
-3. **Run the manager:**
-   ```bash
-   chmod +x ai_stack_manager.py
-   python3 ai_stack_manager.py
-   ```
-   *(Do **not** run the whole script with `sudo python3 ...` — run as your normal user so user-level configs in `~/.config/opencode` and `systemd --user` services belong to your account. The script will prompt for `sudo` only on specific system-level steps.)*
-
-4. **Ensure `~/.local/bin` and `~/.opencode/bin` are in your `PATH`** (if `opencode` or `llama-server` isn't recognized in a new terminal):
-   ```bash
-   export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
-   ```
-   Add that line to `~/.bashrc` or `~/.zshrc` and reload (`source ~/.bashrc` or `source ~/.zshrc`).
-
----
-
-### macOS (Terminal / Zsh)
+### macOS (Apple Silicon & Intel)
 
 Supported hardware: **Apple Silicon (`M1`/`M2`/`M3`/`M4` — `arm64`)** and **Intel Macs (`x64`)**.
 
-1. **Check Python 3** (and optionally install [Homebrew](https://brew.sh/) for native `brew` installs/updates):
-   ```zsh
-   python3 --version
-   ```
-   *(If macOS prompts to install Command Line Developer Tools, approve it, or install Python via `brew install python`.)*
+- Double-click **`Start-AI-Stack-Manager.command`** in Finder, or run:
+  ```zsh
+  git clone https://github.com/weronedatabase-tech/Install-AI-Stack.git
+  cd Install-AI-Stack
+  python3 ai_stack_manager.py
+  ```
+- Background services use macOS LaunchAgents (`~/Library/LaunchAgents/com.opencode.llama-server.plist` and `com.opencode.model-reaper.plist`).
 
-2. **Clone or download the script:**
-   ```zsh
-   git clone https://github.com/<your-username>/<your-repo>.git
-   cd <your-repo>
-   ```
-   Or download just the script:
-   ```zsh
-   curl -fsSL https://raw.githubusercontent.com/<your-username>/<your-repo>/main/ai_stack_manager.py -o ai_stack_manager.py
-   ```
+### Windows 10 / 11 (x64 & ARM64)
 
-3. **Run the manager:**
-   ```zsh
-   python3 ai_stack_manager.py
-   ```
-
-4. **Background Services on macOS:**
-   - `llama-server` runs via LaunchAgent (`~/Library/LaunchAgents/com.opencode.llama-server.plist`).
-   - Auto-Unload Watcher runs via LaunchAgent (`~/Library/LaunchAgents/com.opencode.model-reaper.plist`).
-   - Ollama environment variables are applied via `launchctl setenv`.
-
----
-
-### Windows (PowerShell)
-
-Supported architectures: **Windows 10 / 11 (`x64` and `arm64`)**.
-
-1. **Check Python 3:**
-   ```powershell
-   python --version
-   ```
-   *(If not installed, install via Winget: `winget install Python.Python.3.12`, then open a new PowerShell window.)*
-
-2. **Clone or download the script:**
-   ```powershell
-   git clone https://github.com/<your-username>/<your-repo>.git
-   Set-Location <your-repo>
-   ```
-   Or download the script directly in PowerShell:
-   ```powershell
-   Invoke-WebRequest -Uri "https://raw.githubusercontent.com/<your-username>/<your-repo>/main/ai_stack_manager.py" -OutFile "ai_stack_manager.py"
-   ```
-
-3. **Run the manager:**
-   ```powershell
-   python .\ai_stack_manager.py
-   ```
-   *(If you use the Windows Python Launcher, `py .\ai_stack_manager.py` also works.)*
-
-4. **Notes for Windows PowerShell:**
-   - Open a **new** PowerShell window after Option 1 finishes so updated User `PATH` entries (`%LOCALAPPDATA%\llama.cpp`, `%USERPROFILE%\.opencode\bin`, etc.) and `setx` environment variables take effect.
-   - If you choose `Both` engines, enabling **Windows Developer Mode** allows zero-copy symlinks without elevated prompts; otherwise the script automatically falls back to NTFS hardlinks or copies.
-   - The auto-unload watcher registers a silent Startup launcher at `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\opencode-model-reaper.vbs`.
-
----
-
-### Windows (Command Prompt / CMD)
-
-1. **Open `cmd.exe` and verify Python:**
-   ```bat
-   python --version
-   ```
-
-2. **Download the script with built-in `curl`:**
-   ```bat
-   curl -fsSL https://raw.githubusercontent.com/<your-username>/<your-repo>/main/ai_stack_manager.py -o ai_stack_manager.py
-   ```
-
-3. **Run the manager:**
-   ```bat
-   python ai_stack_manager.py
-   ```
-   *(Or `py ai_stack_manager.py` if `python` is not on your PATH.)*
-
----
-
-## Interactive Menu Guide
-
-When launched, the dashboard displays your OS, CPU/GPU/VRAM profile, free disk space, installed tool versions, live server status (`:11434` and `:8080`), any currently loaded models in VRAM/RAM, and the Auto-Unload watcher status:
-
-| Option | Action | What It Does |
-| :---: | :--- | :--- |
-| **1** | **Install / Setup Stack** | Guided first-time setup (safe to re-run): chooses engine(s), OpenCode CLI/GUI, hardware-matched context & KV cache, Auto-Unload watcher, optional Linux AMD TTM unlock, downloads a curated model pack, links shared weights, and writes `opencode.json`. |
-| **2** | **Update Stack In-Place** | Updates the entire stack or any single component (OpenCode CLI, Desktop GUI, Ollama, `llama.cpp`, or Ollama model tags) using each component's original install method without creating duplicates. |
-| **3** | **Download Latest Frontier Models** | Browse newest/trending Ollama models or Hugging Face GGUFs live, search by keyword, pull curated hardware-matched packs, or pull exact tags/repos—stored once and shared across engines. |
-| **4** | **Audit & Clean Up Duplicates** | Finds and removes duplicate binary installations, broken/incompatible symlinks, and duplicate GGUF files already present in Ollama's blob store. |
-| **5** | **Re-Link Shared Models & Sync OpenCode Config** | Re-links compatible GGUFs between Ollama and `llama-server`, restarts `llama-server` if active, regenerates `~/.config/opencode/opencode.json` from live server model lists, and ensures the Auto-Unload watcher is active. |
-| **6** | **Switch Engine / Manage Services / Unload Models** | Switch live between Ollama-only, `llama.cpp`-only, or Both; change OpenCode's default provider; **immediately unload all loaded models from VRAM/RAM**; toggle Auto-Unload on Exit & set Ollama `OLLAMA_KEEP_ALIVE`; or stop both services. |
-| **7** | **Linux AMD GPU Memory (TTM)** *(Linux AMD only)* | Dynamically unlocks `ttm.pages_limit` (e.g., `104 GiB` on 128 GiB systems or `85%` of RAM on smaller machines) while capping `ttm.page_pool_size` at `4 GiB`, drains parked GPU memory live without rebooting, inspects debugfs pool stats, or reverts TTM tweaks. |
-| **8** | **Diagnose & Repair OpenCode Connection** | Fixes `ECONNREFUSED`, cleans incompatible monolithic multimodal GGUF symlinks, repairs permissions, runs live inference smoke tests, offers Safe Mode recovery, verifies the Auto-Unload watcher, and offers to unload models or tighten Ollama keep-alive. |
-| **9** | **Uninstall / Remove AI Stack** | Full wipe (`REMOVE ALL` confirmation, including all models and optional AMD TTM revert), selective component removal checklist (with automatic post-removal reconciliation), or individual model deletion. |
-| **0** | **Exit** | Exits the interactive manager cleanly. |
+- Double-click **`Start-AI-Stack-Manager.bat`**, or run in PowerShell:
+  ```powershell
+  git clone https://github.com/weronedatabase-tech/Install-AI-Stack.git
+  Set-Location Install-AI-Stack
+  python .\ai_stack_manager.py
+  ```
+- Open a **new** terminal window after Setup finishes so updated User `PATH` entries take effect.
+- On NVIDIA PCs without CUDA Toolkit installed, the manager automatically downloads the matching `cudart` runtime DLLs alongside `llama-server.exe`.
+- The auto-unload watcher registers a silent Startup launcher at `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\opencode-model-reaper.vbs`.
 
 ---
 
@@ -245,9 +208,12 @@ Instead, `ai_stack_manager.py` solves this cleanly in two layers:
 
 ---
 
-## Complete Function Reference (All 109 Functions)
+## Complete Function Reference (Technical)
 
-Below is a technical breakdown of every top-level function in `ai_stack_manager.py`, grouped by subsystem.
+<details>
+<summary>Click to expand the technical breakdown of every subsystem in <code>ai_stack_manager.py</code></summary>
+
+Below is a technical breakdown of the core functions in `ai_stack_manager.py`, grouped by subsystem.
 
 ### 1. State, Paths & Hardware Detection
 
@@ -431,7 +397,9 @@ Below is a technical breakdown of every top-level function in `ai_stack_manager.
 | `remove_opencode_configs_and_cache(sys_info, state)` | Stops and removes the Auto-Unload watcher, deletes all OpenCode configs/caches/state directories, and resets in-memory state. |
 | `menu_remove_specific_models(sys_info, gpu_vendor, state)` | Lists individual Ollama models and standalone `llama-models/` folders for selective deletion, then re-links remaining models and resyncs `opencode.json`. |
 | `menu_uninstall_stack(sys_info, gpu_vendor, state)` | Option 9 uninstaller offering Full Stack Wipe (`REMOVE ALL`), a Selective Component Checklist (with automatic post-removal reconciliation), and Specific Model Removal. |
-| `main()` | Entry point: detects OS, RAM, GPU vendor, hardware profile, and recommended defaults, then runs the live dashboard and interactive menu loop. |
+| `main()` | Entry point: parses CLI flags (`--express`, `--status`, `--doctor`, `--start`, `--stop`, `--version`), detects OS, RAM, multi-GPU hardware profile, and recommended defaults, then runs the live dashboard and interactive menu loop. |
+
+</details>
 
 ---
 

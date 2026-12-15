@@ -16,8 +16,10 @@ Supports: Linux (Arch/CachyOS, Debian/Ubuntu, Fedora/RHEL, openSUSE, generic), m
 Requires: Python 3.8+ (standard library only)
 """
 
+import argparse
 import ctypes
 import datetime
+import errno
 import json
 import os
 import platform
@@ -38,7 +40,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
-USER_AGENT = "OpenCode-Stack-Manager/3.3"
+APP_VERSION = "3.5"
+USER_AGENT = f"OpenCode-Stack-Manager/{APP_VERSION}"
 LLAMA_PORT = 8080
 LLAMA_HOST = "127.0.0.1"
 OLLAMA_PORT = 11434
@@ -51,6 +54,209 @@ REAPER_LOG_FILE = OPENCODE_CONFIG_DIR / "model-reaper.log"
 DEFAULT_OLLAMA_KEEP_ALIVE = "5m"
 TTM_POOL_TARGET_GIB = 4
 TTM_POOL_TARGET_PAGES = TTM_POOL_TARGET_GIB * 1024 * 256  # 1048576 pages (4 GiB)
+
+
+# ==============================================================================
+# Friendly Terminal Styling, Pre-Flight Checks & Plain-English Helpers
+# ==============================================================================
+
+def _enable_ansi_colors() -> bool:
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if not sys.stdout.isatty():
+        return False
+    if platform.system().lower() == "windows":
+        try:
+            os.system("")  # Enables ANSI VT100 processing in Windows 10/11 terminals
+        except Exception:
+            return False
+    return True
+
+
+_USE_COLOR = _enable_ansi_colors()
+
+
+def _c(text: str, code: str) -> str:
+    if not _USE_COLOR:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def ui_bold(text: str) -> str:
+    return _c(text, "1")
+
+
+def ui_dim(text: str) -> str:
+    return _c(text, "2")
+
+
+def ui_green(text: str) -> str:
+    return _c(text, "32")
+
+
+def ui_yellow(text: str) -> str:
+    return _c(text, "33")
+
+
+def ui_red(text: str) -> str:
+    return _c(text, "31")
+
+
+def ui_cyan(text: str) -> str:
+    return _c(text, "36")
+
+
+def get_pc_capability_summary(ram_gb: float, gpu_vendor: str, hw_profile: Dict) -> Tuple[str, str]:
+    """Returns a friendly (tier_name, plain_english_description) describing what AI models this PC can run."""
+    vram_gb = float(hw_profile.get("vram_gb", 0.0) or 0.0)
+    is_unified = bool(hw_profile.get("is_unified", False))
+    effective_gpu = gpu_vendor != "cpu" and not (
+        gpu_vendor == "nvidia" and not hw_profile.get("has_cuda", True) and not hw_profile.get("has_vulkan", False)
+    )
+    mem = ram_gb if (is_unified or not effective_gpu or vram_gb <= 0) else vram_gb
+
+    if not effective_gpu:
+        if ram_gb >= 16:
+            return "CPU Mode", "Runs private local AI on your CPU — best with fast, compact coding models."
+        return "Light CPU Mode", "Runs lightweight AI models on your CPU — compact models keep your PC responsive."
+
+    if mem >= 60:
+        return "Workstation", "Excellent! Your PC can run large, frontier-grade coding AI models locally at full speed."
+    if mem >= 28:
+        return "High Performance", "Great! Your PC can run powerful midrange coding AI models with large memory smoothly."
+    if mem >= 16:
+        return "Enthusiast", "Strong GPU! Runs smart 12B–14B local coding assistants smoothly with zero cloud fees."
+    if mem >= 10:
+        return "Good", "Solid setup! Runs fast, everyday 9B–12B local AI coding models comfortably."
+    return "Starter", "Ready for fast, compact 3B–4B local AI assistants that fit cleanly in your GPU memory."
+
+
+def check_internet_connection(timeout: float = 4.0) -> bool:
+    """Quick connectivity check before starting downloads/installs so offline users get a clear message."""
+    for host, port in (("github.com", 443), ("ollama.com", 443), ("huggingface.co", 443)):
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def estimate_pack_size_gb(pack_label: str) -> float:
+    """Extracts approximate download size in GB from a curated pack label (e.g. '(~16 GB)')."""
+    m_gb = re.search(r'~(\d+(?:\.\d+)?)\s*GB', pack_label, re.I)
+    if m_gb:
+        return float(m_gb.group(1))
+    return 0.0
+
+
+def check_disk_space_for_pack(pack_label: str) -> bool:
+    """Warns clearly in plain English if free disk space is lower than the selected model pack size."""
+    est_gb = estimate_pack_size_gb(pack_label)
+    if est_gb <= 0:
+        return True
+    free_gb = get_free_disk_gb()
+    needed_gb = round(est_gb + 3.0, 1)  # Leave a safe 3 GiB buffer
+    if free_gb < needed_gb:
+        print(f"\n  {ui_yellow('[LOW DISK SPACE]')} This pack needs about {est_gb:.0f} GB (+ 3 GB buffer),")
+        print(f"  but your drive currently has {free_gb} GiB free.")
+        return prompt_yes_no("  Continue downloading anyway? (No lets you pick a smaller pack)", default=False)
+    return True
+
+
+def format_friendly_error(exc: Exception) -> str:
+    """Translates raw Python exceptions into clear, plain-English guidance for non-technical users."""
+    if isinstance(exc, urllib.error.URLError):
+        return (
+            "Could not reach the internet to download files.\n"
+            "  Tip: Check your Wi-Fi/internet connection (or VPN/firewall) and try again.\n"
+            f"  Details: {exc}"
+        )
+    if isinstance(exc, PermissionError):
+        return (
+            "Permission denied while accessing a file or system folder.\n"
+            "  Tip: Re-run the option and enter your administrator/sudo password when prompted.\n"
+            f"  Details: {exc}"
+        )
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ENOSPC:
+        return (
+            "Your disk ran out of free space during installation or model download.\n"
+            "  Tip: Free up disk space (or use Option 4 / Option 9 -> 3 to remove unused models) and retry.\n"
+            f"  Details: {exc}"
+        )
+    if isinstance(exc, FileNotFoundError):
+        return (
+            "A required program or file was not found on your system.\n"
+            "  Tip: Try running Option 1 (Quick Setup) or Option 8 (Fix Connection Issues).\n"
+            f"  Details: {exc}"
+        )
+    return str(exc)
+
+
+def print_getting_started_guide(
+    sys_info: Dict[str, str],
+    ui: str,
+    default_provider: str,
+    default_model: str = "",
+) -> None:
+    """Prints a friendly, jargon-free 'What To Do Next' card after setup completes."""
+    os_name = sys_info["os"]
+    print("\n" + "=" * 80)
+    print(f"  {ui_green('All Set! Your Private Local AI Assistant Is Ready')}")
+    print("=" * 80)
+    print("  How to start using it right now:")
+    if ui in ("gui", "both"):
+        if os_name == "windows":
+            print("    • Open the Desktop App : Open your Start Menu and search for 'OpenCode'")
+        elif os_name == "darwin":
+            print("    • Open the Desktop App : Open Applications -> OpenCode (or press Cmd+Space -> OpenCode)")
+        else:
+            print("    • Open the Desktop App : Open your app launcher and search for 'OpenCode Desktop'")
+    if ui in ("cli", "both"):
+        print("    • Or use the Terminal  : Open a new terminal window in any folder and type:  opencode")
+    if default_model:
+        print(f"    • Active AI Model      : {default_model} (via {default_provider})")
+    print("    • Switch AI Models     : Inside OpenCode, type  /models  anytime to switch models")
+    print("\n  Good to know:")
+    print("    • 100% Private & Free  : Your code and chats stay on your PC — no monthly fees.")
+    print("    • Automatic Cleanup    : Memory is freed automatically a few seconds after you close OpenCode.")
+    print("    • Need help later?     : Re-run this manager and press '8' (Auto-Fix) or 'h' (Beginner's Guide).")
+    if os_name == "windows":
+        print("    • Windows Tip          : Open a NEW terminal window if 'opencode' isn't recognized yet.")
+    print("=" * 80)
+
+
+def menu_beginners_guide(sys_info: Dict[str, str], ram_gb: float, hw_profile: Dict) -> None:
+    """Plain-English Beginner's Guide & Glossary built directly into the CLI."""
+    tier, desc = get_pc_capability_summary(ram_gb, hw_profile.get("gpu_vendor", "cpu"), hw_profile)
+    print("\n" + "=" * 80)
+    print(f"  {ui_bold('Beginner’s Guide & Plain-English Glossary')}")
+    print("=" * 80)
+    print(f"  Your PC Rating : {ui_cyan(tier)} — {desc}")
+    print("\n  What are the pieces of this AI setup?")
+    print("    1. OpenCode (The App You Use)")
+    print("       Your private AI coding assistant (like ChatGPT or Copilot), available as")
+    print("       both a visual Desktop App and a fast terminal app (`opencode`).")
+    print("    2. Ollama & llama.cpp (The Behind-the-Scenes AI Engines)")
+    print("       These run AI models directly on your graphics card (GPU) or processor (CPU).")
+    print("       This manager installs them, keeps them updated, and shares model files so")
+    print("       your hard drive space is never wasted on duplicates.")
+    print("    3. AI Models (The AI 'Brains')")
+    print("       Files you download once (e.g., 3B = compact & fast, 12B–14B = balanced,")
+    print("       30B+ = very smart for PCs with lots of memory). Bigger models need more RAM/VRAM.")
+    print("    4. Context Length (Short-Term Memory)")
+    print("       How much code and chat history the AI can read at once. This tool picks a")
+    print("       safe size automatically so your PC won't freeze or run out of memory.")
+    print("    5. Auto-Unload (Automatic Memory Cleanup)")
+    print("       AI models use GPU/RAM while you're chatting. When you close OpenCode, our")
+    print("       background helper automatically clears that memory so your PC stays fast.")
+    print("\n  Quick Tips:")
+    print("    • First time here?     -> Pick Option 1 -> Express Setup (just press Enter!).")
+    print("    • Want more AI models? -> Pick Option 3 to browse & download free models.")
+    print("    • Something not working? -> Pick Option 8 for automatic diagnosis & repair.")
+    print("    • Want to remove everything cleanly? -> Pick Option 9.")
+    print("=" * 80)
+    input("  Press Enter to return to the main menu...")
 
 
 # ==============================================================================
@@ -76,6 +282,16 @@ def load_state(default_ctx: int = 32768, default_kv: str = "q8_0") -> Dict:
         except Exception:
             pass
     return defaults
+
+
+def get_hardware_fingerprint(sys_info: Dict[str, str], ram_gb: float, hw_profile: Dict) -> str:
+    """Produces a compact hardware signature to detect GPU/RAM/OS changes across runs."""
+    return (
+        f"{sys_info.get('os', '')}:{sys_info.get('arch', '')}:"
+        f"{hw_profile.get('gpu_vendor', 'cpu')}:{hw_profile.get('gpu_name', '')}:"
+        f"{round(float(hw_profile.get('vram_gb', 0.0) or 0.0), 1)}:"
+        f"{int(round(ram_gb))}:{bool(hw_profile.get('is_unified', False))}"
+    )
 
 
 def save_state(state: Dict) -> None:
@@ -162,181 +378,588 @@ def get_free_disk_gb() -> float:
     return round(shutil.disk_usage(target).free / (1024 ** 3), 1)
 
 
-def detect_gpu_vendor(sys_info: Dict[str, str]) -> str:
-    """Detects primary GPU accelerator vendor (apple_silicon, nvidia, amd, intel, or cpu) without false positives from CPU PCI bridges."""
-    sys_name = sys_info["os"]
+_VIRTUAL_GPU_KEYWORDS = (
+    "microsoft basic display",
+    "microsoft remote display",
+    "vmware",
+    "virtualbox",
+    "vbox",
+    "virtio",
+    "qxl",
+    "bochs",
+    "cirrus",
+    "llvmpipe",
+    "parsec virtual",
+    "citrix",
+    "spacedesk",
+    "idd sample",
+    "matrox",
+    "aspeed",
+    "mgag200",
+    "ast2",
+)
+
+_AMD_DGPU_RE = re.compile(
+    r'\b(rx\s*\d+|radeon\s+pro\s+[wv]|instinct|firepro|navi\s*\d+|polaris|radeon\s+vii|vega\s*(?:56|64)|r[79]\s*\d+|w\d{3,4})\b',
+    re.I,
+)
+_AMD_APU_RE = re.compile(
+    r'\b(780m|880m|890m|8060s|8050s|8040s|680m|660m|610m|strix(?:\s*(?:halo|point))?\d*|phoenix\d*|rembrandt\d*|cezanne\d*|renoir\d*|picasso\d*|raven\d*|van\s*gogh\d*|hawk\s*point\d*|krackan\d*|raphael\d*|granite\s*ridge\d*|mendocino\d*|barcelo\d*|lucien\d*|gorgon\s*point\d*|yellow\s*carp|integrated|apu|radeon\(tm\)\s*graphics|radeon\s+graphics)\b',
+    re.I,
+)
+_INTEL_DGPU_RE = re.compile(
+    r'\b(arc\s+(?:pro\s+)?[ab]\d{3}[a-z]?|dg[12]|alchemist|battlemage|data\s+center\s+gpu|flex\s+\d+|max\s+\d+)\b',
+    re.I,
+)
+
+
+def _is_virtual_gpu(name: str) -> bool:
+    low = (name or "").lower()
+    return any(k in low for k in _VIRTUAL_GPU_KEYWORDS)
+
+
+def _find_nvidia_smi() -> Optional[str]:
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    if platform.system().lower() == "windows":
+        for cand in (
+            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "nvidia-smi.exe",
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "NVIDIA Corporation" / "NVSMI" / "nvidia-smi.exe",
+        ):
+            if cand.exists():
+                return str(cand)
+    return None
+
+
+def _parse_cuda_version(nvidia_smi_bin: Optional[str]) -> Optional[Tuple[int, int]]:
+    if not nvidia_smi_bin:
+        return None
+    out = run_capture([nvidia_smi_bin], timeout=8)
+    m = re.search(r'CUDA Version:\s*(\d+)\.(\d+)', out)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return None
+
+
+def _detect_physical_cores(sys_info: Dict[str, str], cpu_threads: int) -> int:
+    os_name = sys_info["os"]
     try:
-        if sys_name == "darwin":
-            if sys_info["arch"] == "arm64":
-                return "apple_silicon"
-            sp_out = run_capture(["system_profiler", "SPDisplaysDataType"]).lower()
-            if "amd" in sp_out or "radeon" in sp_out:
-                return "amd"
-            if "nvidia" in sp_out:
-                return "nvidia"
-            if "intel" in sp_out:
-                return "intel"
-            return "cpu"
-
-        if sys_name == "linux":
-            if shutil.which("nvidia-smi"):
-                if subprocess.run(["nvidia-smi", "-L"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                    return "nvidia"
-            if shutil.which("lspci"):
-                out = subprocess.check_output(["lspci"], text=True, stderr=subprocess.DEVNULL).lower()
-                gpu_lines = [
-                    ln for ln in out.splitlines()
-                    if any(k in ln for k in ("vga compatible", "3d controller", "display controller", "processing accelerators"))
-                ]
-                gpu_text = "\n".join(gpu_lines)
-                if "nvidia" in gpu_text:
-                    return "nvidia"
-                if "amd" in gpu_text or "ati" in gpu_text or "radeon" in gpu_text:
-                    return "amd"
-                if "intel" in gpu_text:
-                    return "intel"
-            # Fallback via sysfs DRM PCI vendor IDs (works even when lspci is not installed)
-            drm_vendors = set()
-            for vfile in sorted(Path("/sys/class/drm").glob("card*/device/vendor")):
-                try:
-                    drm_vendors.add(vfile.read_text(encoding="utf-8", errors="ignore").strip().lower())
-                except Exception:
-                    pass
-            if "0x10de" in drm_vendors:
-                return "nvidia"
-            if "0x1002" in drm_vendors:
-                return "amd"
-            if "0x8086" in drm_vendors:
-                return "intel"
-
-        elif sys_name == "windows":
-            if shutil.which("nvidia-smi"):
-                if subprocess.run(["nvidia-smi", "-L"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                    return "nvidia"
+        if os_name == "linux":
+            cpuinfo = Path("/proc/cpuinfo")
+            if cpuinfo.exists():
+                txt = cpuinfo.read_text(encoding="utf-8", errors="ignore")
+                pairs = set()
+                phys_id = "0"
+                for line in txt.splitlines():
+                    if line.startswith("physical id"):
+                        phys_id = line.split(":", 1)[1].strip()
+                    elif line.startswith("core id"):
+                        pairs.add((phys_id, line.split(":", 1)[1].strip()))
+                if pairs:
+                    return len(pairs)
+        elif os_name == "darwin":
+            out = run_capture(["sysctl", "-n", "hw.physicalcpu"])
+            if out.isdigit() and int(out) > 0:
+                return int(out)
+        elif os_name == "windows":
             out = run_capture([
                 "powershell", "-NoProfile", "-Command",
-                "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name",
-            ]).lower()
-            if "nvidia" in out:
-                return "nvidia"
-            if "amd" in out or "radeon" in out:
-                return "amd"
-            if "intel" in out:
-                return "intel"
+                "(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum",
+            ])
+            if out.isdigit() and int(out) > 0:
+                return int(out)
+    except Exception:
+        pass
+    return max(1, cpu_threads // 2) if cpu_threads >= 4 else max(1, cpu_threads)
+
+
+def _classify_amd_is_unified(gpu_names: List[str], vram_gb: float, ram_gb: float) -> bool:
+    joined = " | ".join(gpu_names)
+    if _AMD_APU_RE.search(joined):
+        return True
+    if _AMD_DGPU_RE.search(joined):
+        return False
+    if vram_gb > 0 and vram_gb <= 4.0 and ram_gb >= 12:
+        return True
+    if vram_gb == 0 and ram_gb >= 12 and Path("/sys/module/ttm/parameters/pages_limit").exists():
+        return True
+    return False
+
+
+def _classify_intel_is_unified(gpu_names: List[str], vram_gb: float) -> bool:
+    joined = " | ".join(gpu_names)
+    if _INTEL_DGPU_RE.search(joined):
+        return False
+    if vram_gb >= 3.5:
+        return False
+    return True
+
+
+def _detect_windows_gpus() -> List[Dict]:
+    """Queries Windows GPUs with 64-bit registry VRAM (avoids 4 GiB Win32_VideoController AdapterRAM overflow)."""
+    ps_script = (
+        "$regMap = @{}; "
+        "Get-ItemProperty -Path 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' "
+        "-ErrorAction SilentlyContinue | ForEach-Object { "
+        "  $desc = $_.DriverDesc; $qw = $_.'HardwareInformation.qwMemorySize'; "
+        "  if ($desc -and $qw) { $regMap[$desc] = [uint64]$qw } "
+        "}; "
+        "$res = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { "
+        "  $nm = $_.Name; $ram = 0; "
+        "  if ($nm -and $regMap.ContainsKey($nm)) { $ram = $regMap[$nm] } "
+        "  elseif ($_.AdapterRAM) { $ram = [uint64]$_.AdapterRAM }; "
+        "  [PSCustomObject]@{ Name = $nm; VRAMBytes = $ram } "
+        "}); "
+        "$res | ConvertTo-Json -Compress"
+    )
+    out = run_capture(["powershell", "-NoProfile", "-Command", ps_script], timeout=12)
+    gpus: List[Dict] = []
+    if not out:
+        return gpus
+    try:
+        parsed = json.loads(out)
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("Name") or "").strip()
+            if not name or _is_virtual_gpu(name):
+                continue
+            vbytes = int(item.get("VRAMBytes") or 0)
+            vgb = round(vbytes / (1024 ** 3), 1) if vbytes > 0 else 0.0
+            low = name.lower()
+            if "nvidia" in low:
+                vendor = "nvidia"
+            elif re.search(r'\b(amd|ati|radeon)\b', low):
+                vendor = "amd"
+            elif "intel" in low:
+                vendor = "intel"
+            else:
+                continue
+            gpus.append({"vendor": vendor, "name": name, "vram_gb": vgb})
+    except Exception:
+        pass
+    return gpus
+
+
+def _detect_linux_gpus() -> List[Dict]:
+    """Enumerates real Linux GPUs via nvidia-smi, lspci, and /sys/class/drm without CPU bridge false positives."""
+    gpus: List[Dict] = []
+    seen_vendors = set()
+
+    # 1. Active NVIDIA GPUs via nvidia-smi (most accurate names + VRAM)
+    smi = _find_nvidia_smi()
+    if smi:
+        nv_out = run_capture([smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], timeout=8)
+        for ln in nv_out.splitlines():
+            parts = [p.strip() for p in ln.split(",")]
+            if len(parts) >= 2 and parts[0]:
+                vgb = round(int(parts[1]) / 1024.0, 1) if parts[1].isdigit() else 0.0
+                gpus.append({"vendor": "nvidia", "name": parts[0], "vram_gb": vgb, "driver_ok": True})
+                seen_vendors.add("nvidia")
+
+    # 2. PCI GPU classes via lspci
+    lspci_names: Dict[str, List[str]] = {"nvidia": [], "amd": [], "intel": []}
+    if shutil.which("lspci"):
+        out = run_capture(["lspci"], timeout=8)
+        for ln in out.splitlines():
+            low = ln.lower()
+            if not any(k in low for k in ("vga compatible", "3d controller", "display controller", "processing accelerators")):
+                continue
+            if _is_virtual_gpu(low):
+                continue
+            desc = ln.split(":", 2)[-1].strip() if ":" in ln else ln.strip()
+            if "nvidia" in low:
+                lspci_names["nvidia"].append(desc)
+            elif re.search(r'\b(amd|ati|radeon)\b', low):
+                lspci_names["amd"].append(desc)
+            elif "intel" in low:
+                lspci_names["intel"].append(desc)
+
+    # 3. Sysfs DRM cards (vendor-filtered VRAM inspection — works even without lspci)
+    drm_vram_by_vendor: Dict[str, List[float]] = {"nvidia": [], "amd": [], "intel": []}
+    vendor_hex_map = {"0x10de": "nvidia", "0x1002": "amd", "0x8086": "intel"}
+    drm_root = Path("/sys/class/drm")
+    if drm_root.exists():
+        for card in sorted(drm_root.glob("card[0-9]*")):
+            if "-" in card.name:
+                continue
+            dev_dir = card / "device"
+            vfile = dev_dir / "vendor"
+            if not vfile.exists():
+                continue
+            try:
+                vhex = vfile.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            except Exception:
+                continue
+            vendor = vendor_hex_map.get(vhex)
+            if not vendor:
+                continue
+            vbytes = 0
+            for mem_file in (dev_dir / "mem_info_vram_total", dev_dir / "lmem_total_bytes"):
+                if mem_file.exists():
+                    try:
+                        raw = mem_file.read_text(encoding="utf-8", errors="ignore").strip()
+                        if raw.isdigit() and int(raw) > 0:
+                            vbytes = max(vbytes, int(raw))
+                    except Exception:
+                        pass
+            drm_vram_by_vendor[vendor].append(round(vbytes / (1024 ** 3), 1) if vbytes > 0 else 0.0)
+
+    for vendor in ("nvidia", "amd", "intel"):
+        if vendor == "nvidia" and "nvidia" in seen_vendors:
+            continue
+        names = lspci_names[vendor]
+        vrams = drm_vram_by_vendor[vendor]
+        count = max(len(names), len(vrams))
+        for idx in range(count):
+            nm = names[idx] if idx < len(names) else f"{vendor.upper()} GPU"
+            vgb = vrams[idx] if idx < len(vrams) else 0.0
+            gpus.append({
+                "vendor": vendor,
+                "name": nm,
+                "vram_gb": vgb,
+                "driver_ok": (vendor != "nvidia"),
+            })
+
+    return gpus
+
+
+def _detect_macos_gpus(sys_info: Dict[str, str], ram_gb: float) -> List[Dict]:
+    if sys_info["arch"] == "arm64":
+        hw_out = run_capture(["system_profiler", "SPHardwareDataType"], timeout=10)
+        chip = "Apple Silicon"
+        m = re.search(r'Chip:\s*(.+)', hw_out)
+        if m:
+            chip = m.group(1).strip()
+        return [{"vendor": "apple_silicon", "name": chip, "vram_gb": round(ram_gb * 0.75, 1), "is_discrete": False}]
+
+    gpus: List[Dict] = []
+    sp_out = run_capture(["system_profiler", "SPDisplaysDataType"], timeout=10)
+    cur_name = ""
+    cur_vram = 0.0
+    for ln in sp_out.splitlines():
+        s = ln.strip()
+        m_chip = re.match(r'^Chipset Model:\s*(.+)$', s, re.I)
+        if m_chip:
+            if cur_name:
+                _append_macos_gpu(gpus, cur_name, cur_vram)
+            cur_name = m_chip.group(1).strip()
+            cur_vram = 0.0
+            continue
+        m_vram = re.match(r'^VRAM.*:\s*(\d+(?:\.\d+)?)\s*(GB|MB)', s, re.I)
+        if m_vram and cur_name:
+            val = float(m_vram.group(1))
+            unit = m_vram.group(2).upper()
+            cur_vram = round(val if unit == "GB" else (val / 1024.0), 1)
+    if cur_name:
+        _append_macos_gpu(gpus, cur_name, cur_vram)
+    return gpus
+
+
+def _append_macos_gpu(gpus: List[Dict], name: str, vram_gb: float) -> None:
+    if _is_virtual_gpu(name):
+        return
+    low = name.lower()
+    if "apple" in low:
+        vendor = "apple_silicon"
+    elif re.search(r'\b(amd|ati|radeon)\b', low):
+        vendor = "amd"
+    elif "nvidia" in low:
+        vendor = "nvidia"
+    elif "intel" in low:
+        vendor = "intel"
+    else:
+        return
+    gpus.append({"vendor": vendor, "name": name, "vram_gb": vram_gb})
+
+
+def _enumerate_all_gpus(sys_info: Dict[str, str], ram_gb: float) -> List[Dict]:
+    os_name = sys_info["os"]
+    if os_name == "darwin":
+        raw_gpus = _detect_macos_gpus(sys_info, ram_gb)
+    elif os_name == "linux":
+        raw_gpus = _detect_linux_gpus()
+    elif os_name == "windows":
+        raw_gpus = _detect_windows_gpus()
+        # Enrich Windows NVIDIA GPUs with exact nvidia-smi VRAM & driver status
+        smi = _find_nvidia_smi()
+        if smi:
+            nv_out = run_capture([smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"], timeout=8)
+            nv_list = []
+            for ln in nv_out.splitlines():
+                parts = [p.strip() for p in ln.split(",")]
+                if len(parts) >= 2 and parts[0]:
+                    vgb = round(int(parts[1]) / 1024.0, 1) if parts[1].isdigit() else 0.0
+                    nv_list.append({"vendor": "nvidia", "name": parts[0], "vram_gb": vgb, "driver_ok": True})
+            if nv_list:
+                raw_gpus = nv_list + [g for g in raw_gpus if g["vendor"] != "nvidia"]
+    else:
+        raw_gpus = []
+
+    enriched: List[Dict] = []
+    for g in raw_gpus:
+        vendor = g["vendor"]
+        nm = g.get("name", vendor)
+        vgb = float(g.get("vram_gb", 0.0) or 0.0)
+        if vendor == "apple_silicon":
+            is_unified = True
+            is_discrete = False
+        elif vendor == "nvidia":
+            is_unified = False
+            is_discrete = True
+        elif vendor == "amd":
+            is_unified = _classify_amd_is_unified([nm], vgb, ram_gb)
+            is_discrete = not is_unified
+        elif vendor == "intel":
+            is_unified = _classify_intel_is_unified([nm], vgb)
+            is_discrete = not is_unified
+        else:
+            is_unified = False
+            is_discrete = False
+        enriched.append({
+            "vendor": vendor,
+            "name": nm,
+            "vram_gb": vgb,
+            "is_unified": is_unified,
+            "is_discrete": is_discrete,
+            "driver_ok": g.get("driver_ok", True),
+        })
+    return enriched
+
+
+def _select_primary_gpu(all_gpus: List[Dict]) -> Optional[Dict]:
+    if not all_gpus:
+        return None
+    vendor_rank = {"apple_silicon": 5, "nvidia": 4, "amd": 3, "intel": 2, "cpu": 0}
+
+    def _score(g: Dict) -> Tuple[int, int, float, int]:
+        is_disc = 1 if g.get("is_discrete") else 0
+        drv_ok = 1 if g.get("driver_ok", True) else 0
+        vram = float(g.get("vram_gb", 0.0) or 0.0)
+        # Prefer active discrete GPUs (ranked by VRAM & vendor), then Apple Silicon, then AMD/Intel iGPUs
+        if g["vendor"] == "apple_silicon":
+            return (2, 1, vram, vendor_rank["apple_silicon"])
+        return (is_disc, drv_ok, vram if vram > 0 else (6.0 if is_disc else 0.0), vendor_rank.get(g["vendor"], 0))
+
+    return max(all_gpus, key=_score)
+
+
+def detect_gpu_vendor(sys_info: Dict[str, str]) -> str:
+    """Detects primary GPU accelerator vendor (apple_silicon, nvidia, amd, intel, or cpu) across hybrid/multi-GPU PCs."""
+    try:
+        ram_gb = get_ram_gb()
+        all_gpus = _enumerate_all_gpus(sys_info, ram_gb)
+        primary = _select_primary_gpu(all_gpus)
+        if primary:
+            return primary["vendor"]
     except Exception:
         pass
     return "cpu"
 
 
 def detect_hardware_profile(sys_info: Dict[str, str], ram_gb: float, gpu_vendor: str) -> Dict:
-    """Builds a cross-platform hardware profile (VRAM, unified memory, ROCm presence, CPU threads, safe memory budget)."""
+    """Builds a cross-platform hardware profile (all GPUs, VRAM, unified memory, CUDA/ROCm/Vulkan/SYCL/Metal, CPU cores, safe memory budget)."""
     os_name = sys_info["os"]
     cpu_threads = os.cpu_count() or 4
+    physical_cores = _detect_physical_cores(sys_info, cpu_threads)
+    all_gpus = _enumerate_all_gpus(sys_info, ram_gb)
+
+    vendor_gpus = [g for g in all_gpus if g["vendor"] == gpu_vendor]
+    primary = _select_primary_gpu(vendor_gpus) if vendor_gpus else _select_primary_gpu(all_gpus)
+
     vram_gb = 0.0
     is_unified = False
-    has_rocm = False
+    gpu_name = ""
+    gpu_count = len(vendor_gpus) if vendor_gpus else (1 if gpu_vendor != "cpu" else 0)
+    driver_warning = ""
+
+    smi = _find_nvidia_smi()
+    cuda_version = _parse_cuda_version(smi) if (gpu_vendor == "nvidia" and smi) else None
+    has_cuda = bool(gpu_vendor == "nvidia" and smi and any(g.get("driver_ok") for g in vendor_gpus))
+    has_rocm = bool(
+        gpu_vendor == "amd"
+        and (
+            (os_name == "linux" and (Path("/opt/rocm").exists() or shutil.which("rocminfo")))
+            or (os_name == "windows" and bool(os.environ.get("HIP_PATH")))
+        )
+    )
+    has_sycl = bool(
+        gpu_vendor == "intel"
+        and (
+            shutil.which("sycl-ls")
+            or Path("/opt/intel/oneapi").exists()
+            or bool(os.environ.get("ONEAPI_ROOT"))
+        )
+    )
+    has_vulkan = bool(
+        shutil.which("vulkaninfo")
+        or (os_name == "linux" and (Path("/usr/lib/libvulkan.so.1").exists() or Path("/usr/lib/x86_64-linux-gnu/libvulkan.so.1").exists() or Path("/usr/lib64/libvulkan.so.1").exists()))
+        or (os_name == "windows" and (Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "vulkan-1.dll").exists())
+    )
+    has_metal = bool(os_name == "darwin" and gpu_vendor in ("apple_silicon", "amd", "intel"))
 
     if gpu_vendor == "apple_silicon":
         is_unified = True
         vram_gb = round(ram_gb * 0.75, 1)
+        gpu_name = primary["name"] if primary else "Apple Silicon"
     elif gpu_vendor == "nvidia":
-        out = run_capture(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"])
-        if out:
-            vals = [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
-            if vals:
-                vram_gb = round(sum(vals) / 1024.0, 1)
+        is_unified = False
+        if vendor_gpus:
+            gpu_name = vendor_gpus[0]["name"]
+            vram_gb = round(sum(float(g.get("vram_gb", 0.0) or 0.0) for g in vendor_gpus), 1)
+        if not has_cuda:
+            driver_warning = "NVIDIA GPU detected, but `nvidia-smi` is unavailable — install/load NVIDIA drivers for CUDA acceleration."
     elif gpu_vendor == "amd":
-        if os_name == "linux":
-            has_rocm = bool(Path("/opt/rocm").exists() or shutil.which("rocminfo"))
-            max_vram_bytes = 0
-            for vf in sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_total")):
-                try:
-                    raw = vf.read_text(encoding="utf-8", errors="ignore").strip()
-                    if raw.isdigit():
-                        max_vram_bytes = max(max_vram_bytes, int(raw))
-                except Exception:
-                    pass
-            if max_vram_bytes > 0:
-                vram_gb = round(max_vram_bytes / (1024 ** 3), 1)
-            # AMD APUs expose small carve-out VRAM (<= 2 GiB) or unified GTT memory pool
-            if vram_gb <= 2.5 or Path("/sys/module/ttm/parameters/pages_limit").exists():
-                if vram_gb <= 4.0 and ram_gb >= 16:
-                    is_unified = True
-        elif os_name == "windows":
-            out = run_capture([
-                "powershell", "-NoProfile", "-Command",
-                "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'AMD|Radeon' } | Select-Object -ExpandProperty AdapterRAM",
-            ])
-            vals = [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
-            if vals:
-                vram_gb = round(max(vals) / (1024 ** 3), 1)
-            if vram_gb <= 2.5 and ram_gb >= 16:
-                is_unified = True
+        if vendor_gpus:
+            # If both discrete AMD GPU and AMD iGPU exist, sum only discrete GPUs
+            disc_amd = [g for g in vendor_gpus if g.get("is_discrete")]
+            active_amd = disc_amd if disc_amd else vendor_gpus
+            gpu_count = len(active_amd)
+            gpu_name = active_amd[0]["name"]
+            is_unified = all(g.get("is_unified", False) for g in active_amd)
+            vram_gb = round(sum(float(g.get("vram_gb", 0.0) or 0.0) for g in active_amd), 1)
+        else:
+            is_unified = _classify_amd_is_unified([], 0.0, ram_gb)
     elif gpu_vendor == "intel":
-        if os_name == "windows":
-            out = run_capture([
-                "powershell", "-NoProfile", "-Command",
-                "Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Intel' } | Select-Object -ExpandProperty AdapterRAM",
-            ])
-            vals = [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
-            if vals:
-                vram_gb = round(max(vals) / (1024 ** 3), 1)
-        if vram_gb <= 2.0:
+        if vendor_gpus:
+            disc_intel = [g for g in vendor_gpus if g.get("is_discrete")]
+            active_intel = disc_intel if disc_intel else vendor_gpus
+            gpu_count = len(active_intel)
+            gpu_name = active_intel[0]["name"]
+            is_unified = all(g.get("is_unified", False) for g in active_intel)
+            vram_gb = round(sum(float(g.get("vram_gb", 0.0) or 0.0) for g in active_intel), 1)
+        else:
             is_unified = True
 
+    # Determine human-readable accelerator backend label
+    if gpu_vendor == "apple_silicon":
+        accel_backend = "Metal"
+    elif gpu_vendor == "nvidia":
+        if has_cuda and cuda_version:
+            accel_backend = f"CUDA {cuda_version[0]}.{cuda_version[1]}"
+        elif has_cuda:
+            accel_backend = "CUDA"
+        elif has_vulkan:
+            accel_backend = "Vulkan (no NVIDIA driver)"
+        else:
+            accel_backend = "CPU fallback (install NVIDIA driver)"
+    elif gpu_vendor == "amd":
+        if os_name == "darwin":
+            accel_backend = "Metal"
+        elif has_rocm:
+            accel_backend = "ROCm / Vulkan"
+        else:
+            accel_backend = "Vulkan"
+    elif gpu_vendor == "intel":
+        if os_name == "darwin":
+            accel_backend = "Metal / CPU"
+        elif has_sycl:
+            accel_backend = "SYCL / Vulkan"
+        else:
+            accel_backend = "Vulkan"
+    else:
+        accel_backend = "CPU"
+
+    # Compute safe fast-inference memory budget:
+    # - Unified memory (Apple Silicon, AMD APU, Intel iGPU): ~75-80% of system RAM
+    # - Discrete GPU (NVIDIA, AMD dGPU, Intel Arc dGPU): primarily VRAM (fast GPU path)
+    # - CPU-only: ~75% of system RAM
     if gpu_vendor == "cpu":
         effective_mem_gb = round(ram_gb * 0.75, 1)
-        gpu_label = f"cpu ({cpu_threads} threads, CPU-only)"
+        fast_gpu_mem_gb = effective_mem_gb
+        gpu_label = f"CPU-only ({physical_cores} cores / {cpu_threads} threads)"
     elif is_unified:
-        effective_mem_gb = round(ram_gb * 0.80, 1)
-        gpu_label = f"{gpu_vendor} (Unified ~{ram_gb} GiB RAM)"
+        effective_mem_gb = round(ram_gb * (0.75 if gpu_vendor == "apple_silicon" else 0.80), 1)
+        fast_gpu_mem_gb = effective_mem_gb
+        name_part = gpu_name or gpu_vendor
+        gpu_label = f"{name_part} (Unified ~{ram_gb} GiB RAM, {accel_backend})"
     elif vram_gb > 0:
-        # Discrete GPU: primary fast budget is VRAM; hybrid offload can borrow system RAM
-        effective_mem_gb = round(max(vram_gb, min(ram_gb * 0.70, vram_gb + ram_gb * 0.35)), 1)
-        gpu_label = f"{gpu_vendor} ({vram_gb} GiB VRAM)"
+        fast_gpu_mem_gb = vram_gb
+        # Hybrid CPU+GPU offload budget (slower than pure VRAM, used only for listing optional larger packs)
+        effective_mem_gb = round(max(vram_gb, min(ram_gb * 0.70, vram_gb + ram_gb * 0.30)), 1)
+        count_prefix = f"{gpu_count}x " if gpu_count > 1 else ""
+        name_part = f"{count_prefix}{gpu_name}" if gpu_name else gpu_vendor
+        gpu_label = f"{name_part} ({vram_gb} GiB VRAM, {accel_backend})"
     else:
         effective_mem_gb = round(ram_gb * 0.70, 1)
-        gpu_label = gpu_vendor
+        fast_gpu_mem_gb = effective_mem_gb
+        name_part = gpu_name or gpu_vendor
+        gpu_label = f"{name_part} ({accel_backend})"
 
     return {
+        "gpu_vendor": gpu_vendor,
+        "gpu_name": gpu_name,
+        "gpu_count": gpu_count,
+        "all_gpus": all_gpus,
         "cpu_threads": cpu_threads,
+        "physical_cores": physical_cores,
         "vram_gb": vram_gb,
         "is_unified": is_unified,
+        "has_cuda": has_cuda,
+        "cuda_version": cuda_version,
         "has_rocm": has_rocm,
+        "has_sycl": has_sycl,
+        "has_vulkan": has_vulkan,
+        "has_metal": has_metal,
+        "accel_backend": accel_backend,
+        "driver_warning": driver_warning,
+        "fast_gpu_mem_gb": fast_gpu_mem_gb,
         "effective_mem_gb": effective_mem_gb,
         "gpu_label": gpu_label,
     }
 
 
 def recommend_hardware_defaults(ram_gb: float, gpu_vendor: str, hw_profile: Optional[Dict] = None) -> Dict:
-    """Computes safe, hardware-matched default context size and KV cache quantization for any machine."""
+    """Computes safe, hardware-matched default context size, KV cache, Flash Attention, and fallback model for any PC."""
     hw = hw_profile or {}
     vram_gb = float(hw.get("vram_gb", 0.0) or 0.0)
     is_unified = bool(hw.get("is_unified", gpu_vendor == "apple_silicon"))
+    effective_gpu = gpu_vendor != "cpu" and not (gpu_vendor == "nvidia" and not hw.get("has_cuda", True) and not hw.get("has_vulkan", False))
 
-    # Use dedicated VRAM for context sizing on discrete GPUs so KV cache fits cleanly in VRAM
-    mem_for_ctx = ram_gb if (is_unified or gpu_vendor == "cpu" or vram_gb <= 0) else vram_gb
+    # Use dedicated VRAM for context sizing on discrete GPUs so KV cache fits cleanly in VRAM without OOM
+    mem_for_ctx = ram_gb if (is_unified or not effective_gpu or vram_gb <= 0) else vram_gb
 
     if mem_for_ctx >= 96:
         ctx_size = 131072
     elif mem_for_ctx >= 60:
         ctx_size = 131072 if is_unified else 65536
-    elif mem_for_ctx >= 30:
+    elif mem_for_ctx >= 28:
         ctx_size = 65536
     elif mem_for_ctx >= 16:
         ctx_size = 32768
     elif mem_for_ctx >= 10:
         ctx_size = 16384
-    else:
+    elif mem_for_ctx >= 6:
         ctx_size = 8192
+    else:
+        ctx_size = 4096
 
-    offer_f16_kv = (mem_for_ctx >= 96 and ram_gb >= 110)
-    kv_type = "q8_0"
+    # On CPU-only systems, llama-server disables --flash-attn and Ollama works best with f16 KV cache
+    flash_attn = effective_gpu
+    kv_type = "q8_0" if flash_attn else "f16"
+    offer_f16_kv = bool(flash_attn and mem_for_ctx >= 96 and ram_gb >= 110)
+
+    # Safe Mode context must NEVER exceed the hardware's recommended context
+    safe_ctx_size = min(ctx_size, 32768) if ctx_size > 32768 else max(4096, ctx_size // 2)
+
+    if mem_for_ctx >= 48:
+        default_fallback_model = "qwen3.6:35b"
+    elif mem_for_ctx >= 14:
+        default_fallback_model = "gemma4:12b"
+    else:
+        default_fallback_model = "qwen2.5-coder:3b"
+
     return {
         "ctx_size": ctx_size,
+        "safe_ctx_size": safe_ctx_size,
         "kv_type": kv_type,
+        "flash_attn": flash_attn,
         "offer_f16_kv": offer_f16_kv,
         "mem_for_ctx": round(mem_for_ctx, 1),
+        "default_fallback_model": default_fallback_model,
     }
 
 
@@ -882,7 +1505,16 @@ def get_tool_version(cmd: str, installs: Optional[List[Dict]] = None) -> str:
                 env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
         out = subprocess.check_output([path, "--version"], text=True, stderr=subprocess.STDOUT, timeout=5, env=env).strip()
         lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-        return lines[0][:60] if lines else "Installed"
+        if not lines:
+            return "Installed"
+        # Ollama prints a warning line before "client version is X.Y.Z" when the daemon is stopped
+        for ln in lines:
+            m_ver = re.search(r'(?:client\s+version\s+is|ollama\s+version\s+is)\s+([0-9][^\s]*)', ln, re.I)
+            if m_ver:
+                return f"v{m_ver.group(1)}"
+        non_warn = [ln for ln in lines if not ln.lower().startswith("warning:")]
+        chosen = non_warn[0] if non_warn else lines[-1]
+        return chosen[:60]
     except Exception:
         return "Installed"
 
@@ -957,24 +1589,53 @@ def get_configured_ollama_keep_alive(sys_info: Dict[str, str]) -> Optional[str]:
     return None
 
 
+def _pacman_pkg_available(pkg: str) -> bool:
+    if not shutil.which("pacman"):
+        return False
+    return subprocess.run(
+        ["pacman", "-Si", pkg],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
 def configure_ollama_env(
     sys_info: Dict[str, str],
     gpu_vendor: str,
-    ctx_size: int = 131072,
+    ctx_size: int = 32768,
     kv_type: str = "q8_0",
     keep_alive: str = DEFAULT_OLLAMA_KEEP_ALIVE,
+    hw_profile: Optional[Dict] = None,
 ) -> None:
-    print(f"\n==> Configuring Ollama ({ctx_size} ctx, Flash Attention, {kv_type} KV, keep_alive={keep_alive})...")
+    hw = hw_profile or {}
+    is_cpu_only = (
+        gpu_vendor == "cpu"
+        or (gpu_vendor == "nvidia" and not hw.get("has_cuda", True) and not hw.get("has_vulkan", False))
+    )
+    use_flash_attn = not is_cpu_only
+    eff_kv = kv_type if use_flash_attn else "f16"
+
+    fa_label = "Flash Attention" if use_flash_attn else "CPU mode (no Flash Attention)"
+    print(f"\n==> Configuring Ollama ({ctx_size} ctx, {fa_label}, {eff_kv} KV, keep_alive={keep_alive})...")
     env_vars = {
         "OLLAMA_CONTEXT_LENGTH": str(ctx_size),
-        "OLLAMA_FLASH_ATTENTION": "1",
-        "OLLAMA_KV_CACHE_TYPE": kv_type,
+        "OLLAMA_FLASH_ATTENTION": "1" if use_flash_attn else "0",
         "OLLAMA_KEEP_ALIVE": str(keep_alive),
         "OLLAMA_MAX_LOADED_MODELS": "1",
     }
+    if use_flash_attn:
+        env_vars["OLLAMA_KV_CACHE_TYPE"] = eff_kv
+
     if gpu_vendor == "amd":
+        # Only force Vulkan when ROCm is not installed; only enable iGPU flag on unified APUs
+        if not hw.get("has_rocm", False) and sys_info["os"] != "darwin":
+            env_vars["OLLAMA_VULKAN"] = "1"
+        if hw.get("is_unified", False):
+            env_vars["OLLAMA_IGPU_ENABLE"] = "1"
+    elif gpu_vendor == "intel" and sys_info["os"] != "darwin" and hw.get("has_vulkan", True):
         env_vars["OLLAMA_VULKAN"] = "1"
-        env_vars["OLLAMA_IGPU_ENABLE"] = "1"
+    elif is_cpu_only:
+        env_vars["OLLAMA_NUM_PARALLEL"] = "1"
 
     os_name = sys_info["os"]
     if os_name == "linux" and shutil.which("systemctl"):
@@ -995,6 +1656,8 @@ def configure_ollama_env(
     elif os_name == "darwin":
         for k, v in env_vars.items():
             run_cmd(["launchctl", "setenv", k, v], check=False)
+        if not use_flash_attn:
+            run_cmd(["launchctl", "unsetenv", "OLLAMA_KV_CACHE_TYPE"], check=False)
     elif os_name == "windows":
         for k, v in env_vars.items():
             run_cmd(["setx", k, v], check=False)
@@ -1004,12 +1667,14 @@ def install_or_update_ollama(
     sys_info: Dict[str, str],
     gpu_vendor: str,
     existing: List[Dict],
-    ctx_size: int = 131072,
+    ctx_size: int = 32768,
     kv_type: str = "q8_0",
     keep_alive: str = DEFAULT_OLLAMA_KEEP_ALIVE,
+    hw_profile: Optional[Dict] = None,
 ) -> None:
     is_update = len(existing) > 0
-    print(f"\n==> {'Updating existing' if is_update else 'Installing'} Ollama...")
+    hw = hw_profile if hw_profile is not None else detect_hardware_profile(sys_info, get_ram_gb(), gpu_vendor)
+    print(f"\n==> {'Updating existing' if is_update else 'Installing'} Ollama ({hw.get('accel_backend', gpu_vendor)})...")
 
     if len(existing) > 1:
         cleanup_duplicate_component("ollama", existing, sys_info)
@@ -1023,13 +1688,29 @@ def install_or_update_ollama(
         if src == "pacman" or (not existing and family == "arch"):
             pkgs = ["ollama"]
             if gpu_vendor == "amd":
-                pkgs += ["ollama-vulkan", "vulkan-radeon", "vulkan-tools"]
+                if hw.get("has_rocm") and _pacman_pkg_available("ollama-rocm"):
+                    pkgs.append("ollama-rocm")
+                elif _pacman_pkg_available("ollama-vulkan"):
+                    pkgs += ["ollama-vulkan", "vulkan-radeon", "vulkan-tools"]
+                elif _pacman_pkg_available("ollama-rocm"):
+                    pkgs.append("ollama-rocm")
             elif gpu_vendor == "nvidia":
-                pkgs += ["ollama-cuda"]
+                if _pacman_pkg_available("ollama-cuda"):
+                    pkgs.append("ollama-cuda")
+            elif gpu_vendor == "intel":
+                if _pacman_pkg_available("ollama-vulkan"):
+                    pkgs += ["ollama-vulkan", "vulkan-intel", "vulkan-tools"]
             run_cmd(["sudo", "pacman", "-Syu" if is_update else "-S", "--needed"] + pkgs)
         else:
             run_shell("curl -fsSL https://ollama.com/install.sh | sh")
-        configure_ollama_env(sys_info, gpu_vendor, ctx_size=ctx_size, kv_type=kv_type, keep_alive=keep_alive)
+        configure_ollama_env(
+            sys_info,
+            gpu_vendor,
+            ctx_size=ctx_size,
+            kv_type=kv_type,
+            keep_alive=keep_alive,
+            hw_profile=hw,
+        )
 
     elif os_name == "darwin":
         if src == "brew" or (not existing and shutil.which("brew")):
@@ -1045,7 +1726,14 @@ def install_or_update_ollama(
                 shutil.rmtree("/Applications/Ollama.app", ignore_errors=True)
             with zipfile.ZipFile(tmp_zip, "r") as zf:
                 zf.extractall("/Applications")
-        configure_ollama_env(sys_info, gpu_vendor, ctx_size=ctx_size, kv_type=kv_type, keep_alive=keep_alive)
+        configure_ollama_env(
+            sys_info,
+            gpu_vendor,
+            ctx_size=ctx_size,
+            kv_type=kv_type,
+            keep_alive=keep_alive,
+            hw_profile=hw,
+        )
 
     elif os_name == "windows":
         if shutil.which("winget"):
@@ -1059,7 +1747,14 @@ def install_or_update_ollama(
             tmp_exe = Path(tempfile.gettempdir()) / "OllamaSetup.exe"
             download_file_resume("https://ollama.com/download/OllamaSetup.exe", tmp_exe)
             run_cmd([str(tmp_exe), "/VERYSILENT", "/NORESTART"])
-        configure_ollama_env(sys_info, gpu_vendor, ctx_size=ctx_size, kv_type=kv_type, keep_alive=keep_alive)
+        configure_ollama_env(
+            sys_info,
+            gpu_vendor,
+            ctx_size=ctx_size,
+            kv_type=kv_type,
+            keep_alive=keep_alive,
+            hw_profile=hw,
+        )
 
 
 def fetch_latest_llamacpp_release_with_assets() -> Dict:
@@ -1079,6 +1774,117 @@ def add_windows_user_path(bin_dir: Path) -> None:
     run_cmd(["powershell", "-NoProfile", "-Command", ps], check=False)
 
 
+def _select_llamacpp_release_asset(
+    assets: List[Dict],
+    os_name: str,
+    arch: str,
+    gpu_vendor: str,
+    hw: Dict,
+) -> Tuple[Optional[Dict], Optional[Dict]]:
+    """
+    Selects the best prebuilt ggml-org/llama.cpp archive for (os, arch, gpu_vendor, hw_profile).
+    Returns (main_asset, extra_runtime_asset) where extra_runtime_asset is e.g. Windows cudart DLL bundle.
+    """
+    def pick_asset(kws_list: List[List[str]], exclude: Optional[List[str]] = None, allow_cudart: bool = False) -> Optional[Dict]:
+        ex = exclude or []
+        for kws in kws_list:
+            for a in assets:
+                n = a["name"].lower()
+                if n.endswith(".sha256"):
+                    continue
+                if not allow_cudart and "cudart" in n:
+                    continue
+                if any(bad in n for bad in ex):
+                    continue
+                if all(k in n for k in kws):
+                    return a
+        return None
+
+    cuda_ver = hw.get("cuda_version")
+    cuda_major = cuda_ver[0] if isinstance(cuda_ver, (tuple, list)) and cuda_ver else 0
+    has_cuda = bool(hw.get("has_cuda", False))
+    has_rocm = bool(hw.get("has_rocm", False))
+    has_sycl = bool(hw.get("has_sycl", False))
+    has_vulkan = bool(hw.get("has_vulkan", False))
+
+    asset = None
+    extra_asset = None
+
+    if os_name == "linux":
+        if arch == "arm64":
+            if gpu_vendor == "nvidia" and has_cuda:
+                cuda_order = [["ubuntu", "cuda", "13", "arm64"], ["ubuntu", "cuda", "12", "arm64"], ["ubuntu", "cuda", "arm64"]] if cuda_major >= 13 else [["ubuntu", "cuda", "12", "arm64"], ["ubuntu", "cuda", "arm64"]]
+                asset = pick_asset(cuda_order + [["ubuntu", "vulkan", "arm64"], ["ubuntu", "arm64"]])
+            elif gpu_vendor == "cpu":
+                asset = pick_asset([["ubuntu", "arm64"]], exclude=["vulkan", "cuda", "rocm", "sycl"]) or pick_asset([["ubuntu", "arm64"]])
+            else:
+                asset = pick_asset([["ubuntu", "vulkan", "arm64"], ["ubuntu", "arm64"]])
+        elif gpu_vendor == "nvidia":
+            if has_cuda:
+                if cuda_major >= 13:
+                    cuda_order = [["ubuntu", "cuda", "13", "x64"], ["ubuntu", "cuda", "12", "x64"], ["ubuntu", "cuda", "x64"]]
+                else:
+                    # Driver supports CUDA 12.x (or unknown): avoid CUDA 13 binary mismatch crashes
+                    cuda_order = [["ubuntu", "cuda", "12", "x64"], ["ubuntu", "cuda", "x64"], ["ubuntu", "cuda", "13", "x64"]]
+                asset = pick_asset(cuda_order + [["ubuntu", "vulkan", "x64"]])
+            elif has_vulkan:
+                asset = pick_asset([["ubuntu", "vulkan", "x64"], ["ubuntu", "x64"]])
+            else:
+                asset = pick_asset([["ubuntu", "x64"]], exclude=["cuda", "rocm", "vulkan", "sycl"]) or pick_asset([["ubuntu", "x64"]])
+        elif gpu_vendor == "amd":
+            if has_rocm:
+                asset = pick_asset([["ubuntu", "rocm", "x64"], ["ubuntu", "hip", "x64"], ["ubuntu", "vulkan", "x64"]])
+            else:
+                asset = pick_asset([["ubuntu", "vulkan", "x64"], ["ubuntu", "rocm", "x64"]])
+        elif gpu_vendor == "intel":
+            if has_sycl:
+                asset = pick_asset([["ubuntu", "sycl", "x64"], ["ubuntu", "vulkan", "x64"], ["ubuntu", "x64"]])
+            else:
+                asset = pick_asset([["ubuntu", "vulkan", "x64"], ["ubuntu", "sycl", "x64"], ["ubuntu", "x64"]])
+        else:
+            asset = pick_asset([["ubuntu", "x64"]], exclude=["cuda", "rocm", "vulkan", "sycl"]) or pick_asset([["ubuntu", "vulkan", "x64"], ["ubuntu", "x64"]])
+
+    elif os_name == "darwin":
+        asset = pick_asset([["macos", "arm64"]] if arch == "arm64" else [["macos", "x64"]])
+
+    elif os_name == "windows":
+        if gpu_vendor == "nvidia":
+            if has_cuda:
+                if cuda_major >= 13:
+                    cuda_order = [["win", "cuda", "13", arch], ["win", "cuda", "12", arch], ["win", "cuda", arch]]
+                else:
+                    cuda_order = [["win", "cuda", "12", arch], ["win", "cuda", arch], ["win", "cuda", "13", arch]]
+                asset = pick_asset(cuda_order + [["win", "vulkan", arch]])
+                if asset and "cuda" in asset["name"].lower():
+                    # Match the corresponding cudart runtime DLL zip so CUDA builds work even without full CUDA Toolkit
+                    m_cv = re.search(r'cuda[-_]?(\d+(?:\.\d+)?)', asset["name"].lower())
+                    if m_cv:
+                        cv_tag = m_cv.group(1)
+                        extra_asset = pick_asset([["cudart", "win", "cuda", cv_tag, arch], ["cudart", "win", cv_tag, arch]], allow_cudart=True)
+                    if not extra_asset:
+                        extra_asset = pick_asset([["cudart", "win", "cuda", arch]], allow_cudart=True)
+            elif has_vulkan:
+                asset = pick_asset([["win", "vulkan", arch], ["win", "cpu", arch]])
+            else:
+                asset = pick_asset([["win", "cpu", arch], ["win", "vulkan", arch]])
+        elif gpu_vendor == "amd":
+            if has_rocm:
+                asset = pick_asset([["win", "hip", arch], ["win", "rocm", arch], ["win", "vulkan", arch]])
+            else:
+                asset = pick_asset([["win", "vulkan", arch], ["win", "hip", arch], ["win", "rocm", arch]])
+        elif gpu_vendor == "intel":
+            if has_sycl:
+                asset = pick_asset([["win", "sycl", arch], ["win", "vulkan", arch], ["win", "cpu", arch]])
+            else:
+                asset = pick_asset([["win", "vulkan", arch], ["win", "sycl", arch], ["win", "cpu", arch]])
+        else:
+            asset = pick_asset([["win", "cpu", arch]], exclude=["cuda", "rocm", "hip", "vulkan", "sycl"]) or pick_asset([["win", "cpu", arch], ["win", "vulkan", arch]])
+        if not asset:
+            asset = pick_asset([["win", "vulkan", arch], ["win", "cpu", arch]])
+
+    return asset, extra_asset
+
+
 def install_or_update_llamacpp(
     sys_info: Dict[str, str],
     gpu_vendor: str,
@@ -1086,7 +1892,8 @@ def install_or_update_llamacpp(
     hw_profile: Optional[Dict] = None,
 ) -> None:
     is_update = len(existing) > 0
-    print(f"\n==> {'Updating existing' if is_update else 'Installing'} llama.cpp (llama-server)...")
+    hw = hw_profile if hw_profile is not None else detect_hardware_profile(sys_info, get_ram_gb(), gpu_vendor)
+    print(f"\n==> {'Updating existing' if is_update else 'Installing'} llama.cpp (llama-server — {hw.get('accel_backend', gpu_vendor)})...")
 
     if len(existing) > 1:
         cleanup_duplicate_component("llamacpp", existing, sys_info)
@@ -1096,103 +1903,85 @@ def install_or_update_llamacpp(
     family = sys_info["family"]
     arch = sys_info["arch"]
     src = existing[0]["source"] if existing else ""
-    hw = hw_profile if hw_profile is not None else detect_hardware_profile(sys_info, get_ram_gb(), gpu_vendor)
 
     if os_name == "linux" and (src == "pacman" or (not existing and family == "arch")):
-        backend_pkg = "ggml-blas"
-        if gpu_vendor == "amd":
-            has_hip = subprocess.run(["pacman", "-Qi", "ggml-hip"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-            has_vk = subprocess.run(["pacman", "-Qi", "ggml-vulkan"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-            if has_hip:
-                backend_pkg = "ggml-hip"
-            elif has_vk:
-                backend_pkg = "ggml-vulkan"
-            else:
-                ram_hint = get_ram_gb()
-                t_gib = get_amd_ttm_target_gib(ram_hint)
-                print("\n  Select AMD GPU backend for llama-server on Arch/CachyOS:")
-                print(f"    1) ROCm (ggml-hip)     — Recommended for high-memory workloads (up to {t_gib} GiB GTT)")
-                print("    2) Vulkan (ggml-vulkan) — Lighter install, works out of the box on all AMD GPUs/APUs")
-                b_ch = input("  Choose [1/2] (default 1): ").strip() or "1"
-                backend_pkg = "ggml-hip" if b_ch == "1" else "ggml-vulkan"
-        elif gpu_vendor == "nvidia":
-            backend_pkg = "ggml-cuda"
-        elif gpu_vendor == "intel":
-            if subprocess.run(["pacman", "-Si", "ggml-sycl"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                backend_pkg = "ggml-sycl"
-            elif subprocess.run(["pacman", "-Si", "ggml-vulkan"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                backend_pkg = "ggml-vulkan"
+        # Support both CachyOS-style (`llama-cpp` + `ggml-*`) and standard Arch-style (`llama.cpp-*`) packages
+        if _pacman_pkg_available("llama-cpp"):
+            backend_pkg = "ggml-blas"
+            if gpu_vendor == "amd":
+                has_hip = subprocess.run(["pacman", "-Qi", "ggml-hip"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+                has_vk = subprocess.run(["pacman", "-Qi", "ggml-vulkan"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+                if has_hip:
+                    backend_pkg = "ggml-hip"
+                elif has_vk:
+                    backend_pkg = "ggml-vulkan"
+                elif _pacman_pkg_available("ggml-hip") and _pacman_pkg_available("ggml-vulkan"):
+                    ram_hint = get_ram_gb()
+                    t_gib = get_amd_ttm_target_gib(ram_hint)
+                    default_b = "1" if hw.get("has_rocm") else "2"
+                    print("\n  Select AMD GPU backend for llama-server on Arch/CachyOS:")
+                    print(f"    1) ROCm (ggml-hip)      — Best for ROCm-installed / high-memory workloads (up to {t_gib} GiB GTT)")
+                    print("    2) Vulkan (ggml-vulkan) — Lighter install, works out of the box on all AMD GPUs/APUs")
+                    b_ch = input(f"  Choose [1/2] (default {default_b}): ").strip() or default_b
+                    backend_pkg = "ggml-hip" if b_ch == "1" else "ggml-vulkan"
+                elif _pacman_pkg_available("ggml-vulkan"):
+                    backend_pkg = "ggml-vulkan"
+            elif gpu_vendor == "nvidia" and hw.get("has_cuda", True) and _pacman_pkg_available("ggml-cuda"):
+                backend_pkg = "ggml-cuda"
+            elif gpu_vendor == "intel":
+                if hw.get("has_sycl") and _pacman_pkg_available("ggml-sycl"):
+                    backend_pkg = "ggml-sycl"
+                elif _pacman_pkg_available("ggml-vulkan"):
+                    backend_pkg = "ggml-vulkan"
 
-        pkgs = ["llama-cpp", backend_pkg]
-        if gpu_vendor == "amd" and backend_pkg == "ggml-vulkan":
-            pkgs.append("vulkan-radeon")
-        elif gpu_vendor == "intel" and backend_pkg == "ggml-vulkan":
-            pkgs.append("vulkan-intel")
-        run_cmd(["sudo", "pacman", "-Syu" if is_update else "-S", "--needed"] + pkgs)
-        return
+            pkgs = ["llama-cpp", backend_pkg]
+            if gpu_vendor == "amd" and backend_pkg == "ggml-vulkan":
+                pkgs.append("vulkan-radeon")
+            elif gpu_vendor == "intel" and backend_pkg == "ggml-vulkan":
+                pkgs.append("vulkan-intel")
+            run_cmd(["sudo", "pacman", "-Syu" if is_update else "-S", "--needed"] + pkgs)
+            return
+
+        # Standard Arch repo package names (`llama.cpp-cuda`, `llama.cpp-vulkan`, `llama.cpp-hip`, `llama.cpp-sycl`, `llama.cpp`)
+        arch_candidates: List[str] = []
+        if gpu_vendor == "nvidia" and hw.get("has_cuda", True):
+            arch_candidates = ["llama.cpp-cuda", "llama.cpp-vulkan", "llama.cpp"]
+        elif gpu_vendor == "amd":
+            arch_candidates = (["llama.cpp-hip", "llama.cpp-vulkan", "llama.cpp"] if hw.get("has_rocm") else ["llama.cpp-vulkan", "llama.cpp-hip", "llama.cpp"])
+        elif gpu_vendor == "intel":
+            arch_candidates = (["llama.cpp-sycl", "llama.cpp-vulkan", "llama.cpp"] if hw.get("has_sycl") else ["llama.cpp-vulkan", "llama.cpp-sycl", "llama.cpp"])
+        else:
+            arch_candidates = ["llama.cpp"]
+        chosen_arch_pkg = next((p for p in arch_candidates if _pacman_pkg_available(p)), None)
+        if chosen_arch_pkg:
+            pkgs = [chosen_arch_pkg]
+            if chosen_arch_pkg == "llama.cpp-vulkan":
+                if gpu_vendor == "amd":
+                    pkgs.append("vulkan-radeon")
+                elif gpu_vendor == "intel":
+                    pkgs.append("vulkan-intel")
+            run_cmd(["sudo", "pacman", "-Syu" if is_update else "-S", "--needed"] + pkgs)
+            return
 
     if os_name == "darwin" and (src == "brew" or (not existing and shutil.which("brew"))):
         run_cmd(["brew", "upgrade" if is_update else "install", "llama.cpp"], check=False)
         return
 
-    if os_name == "windows" and (src in ("winget-or-installer", "") and shutil.which("winget")):
+    # On Windows, winget's ggml.llamacpp may not match CUDA/ROCm/SYCL GPU backends; use winget only for CPU or existing winget installs
+    if os_name == "windows" and ((src == "winget-or-installer") or (not existing and gpu_vendor == "cpu")) and shutil.which("winget"):
         verb = "upgrade" if is_update else "install"
         if run_cmd(["winget", verb, "--id", "ggml.llamacpp", "-e", "--silent"], check=False) == 0:
             return
 
-    # Universal prebuilt binary install/update in-place (matched to OS, CPU arch, and GPU backend)
+    # Universal prebuilt binary install/update in-place (matched to OS, CPU arch, GPU vendor & driver capabilities)
     rel = fetch_latest_llamacpp_release_with_assets()
     assets = rel.get("assets", [])
-
-    def pick_asset(kws_list: List[List[str]], exclude: Optional[List[str]] = None) -> Optional[Dict]:
-        ex = exclude or []
-        for kws in kws_list:
-            for a in assets:
-                n = a["name"].lower()
-                if "cudart" in n or n.endswith(".sha256"):
-                    continue
-                if any(bad in n for bad in ex):
-                    continue
-                if all(k in n for k in kws):
-                    return a
-        return None
-
-    asset = None
-    if os_name == "linux":
-        if arch == "arm64":
-            if gpu_vendor == "cpu":
-                asset = pick_asset([["ubuntu", "arm64"]], exclude=["vulkan", "cuda", "rocm", "sycl"]) or pick_asset([["ubuntu", "arm64"]])
-            else:
-                asset = pick_asset([["ubuntu", "vulkan", "arm64"], ["ubuntu", "arm64"]])
-        elif gpu_vendor == "nvidia":
-            asset = pick_asset([["ubuntu", "cuda", "13", "x64"], ["ubuntu", "cuda", "12", "x64"], ["ubuntu", "vulkan", "x64"]])
-        elif gpu_vendor == "amd":
-            if hw.get("has_rocm"):
-                asset = pick_asset([["ubuntu", "rocm", "x64"], ["ubuntu", "vulkan", "x64"]])
-            else:
-                asset = pick_asset([["ubuntu", "vulkan", "x64"], ["ubuntu", "rocm", "x64"]])
-        elif gpu_vendor == "intel":
-            asset = pick_asset([["ubuntu", "vulkan", "x64"], ["ubuntu", "sycl", "x64"], ["ubuntu", "x64"]])
-        else:
-            # CPU-only Linux: prefer clean CPU build (no GPU driver dependency)
-            asset = pick_asset([["ubuntu", "x64"]], exclude=["cuda", "rocm", "vulkan", "sycl"]) or pick_asset([["ubuntu", "vulkan", "x64"], ["ubuntu", "x64"]])
-    elif os_name == "darwin":
-        asset = pick_asset([["macos", "arm64"]] if arch == "arm64" else [["macos", "x64"]])
-    elif os_name == "windows":
-        if gpu_vendor == "nvidia":
-            asset = pick_asset([["win", "cuda", "13", arch], ["win", "cuda", "12", arch], ["win", "vulkan", arch]])
-        elif gpu_vendor == "amd":
-            asset = pick_asset([["win", "vulkan", arch], ["win", "rocm", arch]])
-        elif gpu_vendor == "intel":
-            asset = pick_asset([["win", "vulkan", arch], ["win", "sycl", arch]])
-        else:
-            asset = pick_asset([["win", "cpu", arch], ["win", "vulkan", arch]])
-        if not asset:
-            asset = pick_asset([["win", "vulkan", arch], ["win", "cpu", arch]])
+    asset, extra_asset = _select_llamacpp_release_asset(assets, os_name, arch, gpu_vendor, hw)
 
     if not asset:
         raise RuntimeError(f"No matching prebuilt llama.cpp release asset found for {os_name}/{arch}/{gpu_vendor}.")
 
+    print(f"  Selected release asset: {asset['name']}")
     tmp_pkg = Path(tempfile.gettempdir()) / asset["name"]
     download_file_resume(asset["browser_download_url"], tmp_pkg, asset.get("size", 0))
 
@@ -1201,14 +1990,24 @@ def install_or_update_llamacpp(
         target.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(tmp_pkg, "r") as zf:
             zf.extractall(target)
+        if extra_asset and not shutil.which("nvcc"):
+            print(f"  Downloading companion CUDA runtime DLLs: {extra_asset['name']}")
+            tmp_extra = Path(tempfile.gettempdir()) / extra_asset["name"]
+            download_file_resume(extra_asset["browser_download_url"], tmp_extra, extra_asset.get("size", 0))
+            with zipfile.ZipFile(tmp_extra, "r") as zf:
+                zf.extractall(target)
         add_windows_user_path(target)
     else:
         opt_dir = Path.home() / ".local" / "opt" / "llama.cpp"
         if opt_dir.exists():
             shutil.rmtree(opt_dir)
         opt_dir.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(tmp_pkg, "r:*") as tf:
-            tf.extractall(opt_dir)
+        if tmp_pkg.name.endswith(".zip"):
+            with zipfile.ZipFile(tmp_pkg, "r") as zf:
+                zf.extractall(opt_dir)
+        else:
+            with tarfile.open(tmp_pkg, "r:*") as tf:
+                tf.extractall(opt_dir)
         bin_dir = Path.home() / ".local" / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
         for tool in ("llama-server", "llama-cli"):
@@ -1241,6 +2040,8 @@ def _probe_llama_server_flags(llama_bin: str) -> Dict[str, object]:
         "has_jinja": True,
         "has_no_mmproj_offload": False,
         "has_ngl": True,
+        "has_fit": False,
+        "has_threads": True,
     }
     try:
         env = dict(os.environ)
@@ -1266,6 +2067,8 @@ def _probe_llama_server_flags(llama_bin: str) -> Dict[str, object]:
         flags["has_jinja"] = "--jinja" in out
         flags["has_no_mmproj_offload"] = "--no-mmproj-offload" in out
         flags["has_ngl"] = ("-ngl" in out or "--n-gpu-layers" in out)
+        flags["has_fit"] = ("--fit " in out or "--fit\n" in out or "-fit" in out)
+        flags["has_threads"] = ("-t," in out or "--threads" in out)
     except Exception:
         pass
     return flags
@@ -1274,14 +2077,21 @@ def _probe_llama_server_flags(llama_bin: str) -> Dict[str, object]:
 def _build_llama_server_args(
     llama_bin: str,
     mdir: Path,
-    ctx_size: int = 131072,
+    ctx_size: int = 32768,
     kv_type: str = "q8_0",
     gpu_vendor: str = "",
     safe_mode: bool = False,
+    hw_profile: Optional[Dict] = None,
 ) -> Tuple[List[str], Optional[str]]:
     flags = _probe_llama_server_flags(llama_bin)
+    hw = hw_profile or {}
+    is_cpu_only = (
+        gpu_vendor == "cpu"
+        or (gpu_vendor == "nvidia" and not hw.get("has_cuda", True) and not hw.get("has_vulkan", False))
+    )
     eff_ctx = min(ctx_size, 32768) if safe_mode else ctx_size
-    eff_kv = "q8_0" if safe_mode else kv_type
+    if safe_mode and ctx_size <= 32768:
+        eff_ctx = max(4096, ctx_size // 2)
 
     args: List[str] = [
         llama_bin,
@@ -1313,20 +2123,40 @@ def _build_llama_server_args(
                 args += ["--mmproj", str(first_mmproj)]
 
     args += ["--ctx-size", str(eff_ctx)]
-    if gpu_vendor != "cpu":
+
+    # Flash Attention + KV cache quantization:
+    # llama-server requires Flash Attention to be enabled when using quantized V cache (q8_0 / q4_0).
+    fa_enabled = False
+    if not is_cpu_only:
         if flags["flash_attn_mode"] == "on":
             args += ["--flash-attn", "on"]
+            fa_enabled = True
         elif flags["flash_attn_mode"] == "bare":
             args += ["--flash-attn"]
+            fa_enabled = True
 
+    eff_kv = ("q8_0" if safe_mode else kv_type) if fa_enabled else "f16"
     if flags["has_cache_type"]:
         args += ["--cache-type-k", eff_kv, "--cache-type-v", eff_kv]
+
     if flags["has_ngl"]:
-        args += ["-ngl", "0" if gpu_vendor == "cpu" else "99"]
+        args += ["-ngl", "0" if is_cpu_only else "999"]
+
+    # On discrete GPUs with limited VRAM (< 48 GiB), enable --fit on (when supported) so oversized models auto-fit without OOM
+    if not is_cpu_only and not hw.get("is_unified", False) and flags.get("has_fit"):
+        vram = float(hw.get("vram_gb", 0.0) or 0.0)
+        if 0 < vram < 48:
+            args += ["--fit", "on"]
+
+    # On CPU-only machines, pin threads to physical cores to prevent SMT contention
+    if is_cpu_only and flags.get("has_threads"):
+        phys = int(hw.get("physical_cores") or max(1, (os.cpu_count() or 4) // 2))
+        args += ["-t", str(max(1, phys))]
+
     if flags["has_jinja"]:
         args += ["--jinja"]
     # Prevents AMD ROCm/HIP MUL_MAT crashes on multimodal models (e.g., devstral-small-2, gemma4)
-    if (gpu_vendor == "amd" or (safe_mode and gpu_vendor != "cpu")) and flags["has_no_mmproj_offload"]:
+    if (gpu_vendor == "amd" or (safe_mode and not is_cpu_only)) and flags["has_no_mmproj_offload"]:
         args += ["--no-mmproj-offload"]
 
     return args, _find_bundled_llama_lib_dir(llama_bin)
@@ -1396,10 +2226,11 @@ def _check_port_in_use(host: str, port: int) -> bool:
 def configure_and_start_llama_server(
     sys_info: Dict[str, str],
     existing: List[Dict],
-    ctx_size: int = 131072,
+    ctx_size: int = 32768,
     kv_type: str = "q8_0",
     gpu_vendor: str = "",
     safe_mode: bool = False,
+    hw_profile: Optional[Dict] = None,
 ) -> bool:
     llama_bin = str(existing[0]["path"]) if existing else shutil.which("llama-server")
     if not llama_bin:
@@ -1424,6 +2255,7 @@ def configure_and_start_llama_server(
         kv_type=kv_type,
         gpu_vendor=gpu_vendor,
         safe_mode=safe_mode,
+        hw_profile=hw_profile,
     )
 
     os_name = sys_info["os"]
@@ -1508,14 +2340,17 @@ def configure_and_start_llama_server(
     _print_llama_server_recent_logs(sys_info, lines=25)
 
     if not safe_mode:
-        if prompt_yes_no("\n  Retry starting llama-server in Safe Mode (32k ctx, q8_0 KV, --no-mmproj-offload)?", default=True):
+        safe_ctx = min(ctx_size, 32768) if ctx_size > 32768 else max(4096, ctx_size // 2)
+        safe_desc = f"{safe_ctx} ctx, f16 KV, CPU" if gpu_vendor == "cpu" else f"{safe_ctx} ctx, q8_0 KV, --no-mmproj-offload"
+        if prompt_yes_no(f"\n  Retry starting llama-server in Safe Mode ({safe_desc})?", default=True):
             return configure_and_start_llama_server(
                 sys_info=sys_info,
                 existing=existing,
-                ctx_size=32768,
-                kv_type="q8_0",
+                ctx_size=ctx_size,
+                kv_type="f16" if gpu_vendor == "cpu" else "q8_0",
                 gpu_vendor=gpu_vendor,
                 safe_mode=True,
+                hw_profile=hw_profile,
             )
     return False
 
@@ -1586,13 +2421,19 @@ def diagnose_and_repair_connection(
     gpu_vendor: str,
     installs: Dict[str, List[Dict]],
     state: Dict,
+    hw_profile: Optional[Dict] = None,
 ) -> None:
     """Diagnoses and fixes OpenCode ECONNREFUSED / GGUF mismatch / llama-server / Ollama issues."""
+    ram_gb = get_ram_gb()
+    hw = hw_profile if hw_profile is not None else detect_hardware_profile(sys_info, ram_gb, gpu_vendor)
+    hw_rec = recommend_hardware_defaults(ram_gb, gpu_vendor, hw)
     backend = state.get("backend", "both")
-    ctx_size = state.get("ctx_size", 131072)
-    kv_type = state.get("kv_type", "q8_0")
+    ctx_size = state.get("ctx_size", hw_rec["ctx_size"])
+    kv_type = state.get("kv_type", hw_rec["kv_type"])
     local_only = state.get("local_only", False)
     default_provider = state.get("default_provider", "ollama")
+    accel_label = hw.get("accel_backend", gpu_vendor)
+    safe_ctx = min(ctx_size, 32768) if ctx_size > 32768 else max(4096, ctx_size // 2)
 
     print("\n" + "=" * 78)
     print("  OpenCode & Engine Connection Diagnostics / Auto-Repair")
@@ -1658,6 +2499,7 @@ def diagnose_and_repair_connection(
                 ctx_size=ctx_size,
                 kv_type=kv_type,
                 gpu_vendor=gpu_vendor,
+                hw_profile=hw,
             )
         else:
             print("\n  llama-server is listening on :8080.")
@@ -1671,6 +2513,7 @@ def diagnose_and_repair_connection(
                     ctx_size=ctx_size,
                     kv_type=kv_type,
                     gpu_vendor=gpu_vendor,
+                    hw_profile=hw,
                 )
 
     removed_set = set(sync_res["removed_incompatible"])
@@ -1730,7 +2573,7 @@ def diagnose_and_repair_connection(
             print("  Use Ollama in OpenCode now, or download a standard split Hugging Face GGUF via Option 3 -> 2 for llama.cpp.")
         elif live_models:
             test_model = active_model if (active_provider == "llama.cpp" and active_model in live_models) else (cfg_model if (cfg_model in live_models) else live_models[0])
-            if prompt_yes_no(f"\n  Run live inference smoke test on llama.cpp '{test_model}' (catches loader/ROCm crashes)?", default=True):
+            if prompt_yes_no(f"\n  Run live inference smoke test on llama.cpp '{test_model}' (catches loader/{accel_label} crashes)?", default=True):
                 print(f"  Loading & testing '{test_model}' on http://{LLAMA_HOST}:{LLAMA_PORT}/v1 (first load can take 15-45s)...")
                 ok, detail = test_llama_server_inference(test_model)
                 if ok:
@@ -1750,9 +2593,20 @@ def diagnose_and_repair_connection(
                         print("\n  [DIAGNOSIS] `unknown model architecture`: Your installed llama-server build is too old")
                         print("  for this model architecture. Update llama.cpp in-place to add support.")
                     else:
-                        print("\n  Common causes on AMD Linux: multimodal mmproj offload crash or 131k f16 KV cache OOM.")
+                        if gpu_vendor == "nvidia":
+                            print("\n  Common causes on NVIDIA: VRAM OOM (context/model too large for VRAM) or CUDA driver/runtime version mismatch.")
+                        elif gpu_vendor == "amd":
+                            print("\n  Common causes on AMD: multimodal mmproj offload crash, oversized context KV cache OOM, or Linux TTM limit.")
+                        elif gpu_vendor == "apple_silicon":
+                            print("\n  Common causes on Apple Silicon: model + KV cache exceeding Metal wired memory limit.")
+                        elif gpu_vendor == "intel":
+                            print("\n  Common causes on Intel GPU: VRAM/shared memory OOM or Vulkan/SYCL driver mismatch.")
+                        else:
+                            print("\n  Common causes on CPU: model + context exceeding available RAM or incompatible binary build.")
 
-                    print("    1) Restart llama-server in Safe Mode (32k ctx, q8_0 KV, --no-mmproj-offload) & re-test")
+                    safe_kv = "f16" if gpu_vendor == "cpu" else "q8_0"
+                    safe_hint = f"{safe_ctx} ctx, {safe_kv} KV" + ("" if gpu_vendor == "cpu" else ", --no-mmproj-offload")
+                    print(f"    1) Restart llama-server in Safe Mode ({safe_hint}) & re-test")
                     if installs["ollama"]:
                         print("    2) Switch OpenCode default provider to Ollama & smoke-test")
                     print("    3) Update llama.cpp (llama-server) in-place & restart")
@@ -1762,22 +2616,24 @@ def diagnose_and_repair_connection(
                     r_ch = input(f"  Choose recovery [0-4] (default {default_rec}): ").strip() or default_rec
 
                     if r_ch == "1":
-                        state["ctx_size"] = 32768
-                        state["kv_type"] = "q8_0"
+                        state["ctx_size"] = safe_ctx
+                        state["kv_type"] = safe_kv
                         save_state(state)
                         if configure_and_start_llama_server(
                             sys_info,
                             installs["llamacpp"],
-                            ctx_size=32768,
-                            kv_type="q8_0",
+                            ctx_size=ctx_size,
+                            kv_type=safe_kv,
                             gpu_vendor=gpu_vendor,
                             safe_mode=True,
+                            hw_profile=hw,
                         ):
                             sync_opencode_v2_config(
                                 backend=eff_backend,
-                                ctx_limit=32768,
+                                ctx_limit=safe_ctx,
                                 local_only=local_only,
                                 default_provider="llama.cpp",
+                                fallback_model=hw_rec["default_fallback_model"],
                             )
                             ok2, detail2 = test_llama_server_inference(test_model)
                             print(f"  Safe Mode test: {'PASS -> ' + repr(detail2) if ok2 else 'FAIL -> ' + detail2}")
@@ -1793,13 +2649,14 @@ def diagnose_and_repair_connection(
                             ctx_limit=ctx_size,
                             local_only=local_only,
                             default_provider="ollama",
+                            fallback_model=hw_rec["default_fallback_model"],
                         )
                         ol_models2 = get_installed_ollama_models()
                         if ol_models2:
                             ok_ol2, detail_ol2 = test_ollama_inference(ol_models2[0])
                             print(f"  Ollama smoke test ({ol_models2[0]}): {'PASS -> ' + repr(detail_ol2) if ok_ol2 else 'FAIL -> ' + detail_ol2}")
                     elif r_ch == "3":
-                        install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"])
+                        install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"], hw_profile=hw)
                         refreshed_lc = detect_component_installs(sys_info)["llamacpp"]
                         if configure_and_start_llama_server(
                             sys_info,
@@ -1807,6 +2664,7 @@ def diagnose_and_repair_connection(
                             ctx_size=ctx_size,
                             kv_type=kv_type,
                             gpu_vendor=gpu_vendor,
+                            hw_profile=hw,
                         ):
                             ok3, detail3 = test_llama_server_inference(test_model)
                             print(f"  Updated llama-server test: {'PASS -> ' + repr(detail3) if ok3 else 'FAIL -> ' + detail3}")
@@ -1831,12 +2689,14 @@ def diagnose_and_repair_connection(
                                 ctx_size=ctx_size,
                                 kv_type=kv_type,
                                 gpu_vendor=gpu_vendor,
+                                hw_profile=hw,
                             )
                             sync_opencode_v2_config(
                                 backend=eff_backend,
                                 ctx_limit=ctx_size,
                                 local_only=local_only,
                                 default_provider="ollama" if installs["ollama"] else "llama.cpp",
+                                fallback_model=hw_rec["default_fallback_model"],
                             )
     elif needs_llama and not lc_up:
         print("\n  [STILL DOWN] llama-server failed to stay up on :8080.")
@@ -1858,7 +2718,7 @@ def diagnose_and_repair_connection(
         if cur_ka and cur_ka != target_ka and cur_ka in ("15m", "30m", "60m", "1h", "-1"):
             print(f"\n  [NOTE] Ollama OLLAMA_KEEP_ALIVE is set to '{cur_ka}' (holds models in memory after idle).")
             if prompt_yes_no(f"  Update Ollama keep-alive to '{target_ka}' (auto-unload watcher handles immediate exit unload)?", default=True):
-                configure_ollama_env(sys_info, gpu_vendor, ctx_size=ctx_size, kv_type=kv_type, keep_alive=target_ka)
+                configure_ollama_env(sys_info, gpu_vendor, ctx_size=ctx_size, kv_type=kv_type, keep_alive=target_ka, hw_profile=hw)
 
     loaded_ol = get_loaded_ollama_models() if ollama_api_up() else []
     loaded_lc = get_loaded_llamacpp_models() if llama_server_up() else []
@@ -1871,7 +2731,7 @@ def diagnose_and_repair_connection(
             summary_parts.append(f"llama-server: {', '.join(loaded_lc)}")
         print(f"\n  Currently loaded in memory: {' | '.join(summary_parts)}")
         if prompt_yes_no("  Unload loaded model(s) from GPU/RAM now (keeps engines running)?", default=True):
-            unload_all_loaded_models(sys_info, gpu_vendor, installs, state)
+            unload_all_loaded_models(sys_info, gpu_vendor, installs, state, hw_profile=hw)
 
     print("\n  Tip: If an OpenCode terminal tab was already open, restart `opencode` (or run `/models`) to pick up changes.")
 
@@ -2042,6 +2902,7 @@ def unload_llamacpp_models(
     gpu_vendor: str,
     installs: Dict[str, List[Dict]],
     state: Dict,
+    hw_profile: Optional[Dict] = None,
 ) -> List[str]:
     """Unloads loaded models from llama-server router mode (or restarts llama-server cleanly if fallback needed)."""
     if not llama_server_up():
@@ -2073,12 +2934,14 @@ def unload_llamacpp_models(
     if need_restart_fallback:
         print("  llama-server still holds model memory — restarting service cleanly to release GPU/RAM...")
         if installs.get("llamacpp"):
+            hw_rec = recommend_hardware_defaults(get_ram_gb(), gpu_vendor, hw_profile)
             configure_and_start_llama_server(
                 sys_info,
                 installs["llamacpp"],
-                ctx_size=state.get("ctx_size", 131072),
-                kv_type=state.get("kv_type", "q8_0"),
+                ctx_size=state.get("ctx_size", hw_rec["ctx_size"]),
+                kv_type=state.get("kv_type", hw_rec["kv_type"]),
                 gpu_vendor=gpu_vendor,
+                hw_profile=hw_profile,
             )
         elif sys_info["os"] == "linux" and shutil.which("systemctl"):
             run_cmd(["systemctl", "--user", "restart", "llama-server"], check=False)
@@ -2096,11 +2959,12 @@ def unload_all_loaded_models(
     gpu_vendor: str,
     installs: Dict[str, List[Dict]],
     state: Dict,
+    hw_profile: Optional[Dict] = None,
 ) -> None:
     """Unloads all models currently loaded in Ollama and llama-server while keeping both services listening."""
     print("\n==> Unloading all loaded models from GPU/RAM (engines stay listening)...")
     ol_freed = unload_ollama_models()
-    lc_freed = unload_llamacpp_models(sys_info, gpu_vendor, installs, state)
+    lc_freed = unload_llamacpp_models(sys_info, gpu_vendor, installs, state, hw_profile=hw_profile)
 
     if ol_freed:
         print(f"  Ollama unloaded      : {', '.join(ol_freed)}")
@@ -3410,9 +4274,10 @@ def download_and_link_model(
 
 def sync_opencode_v2_config(
     backend: str,
-    ctx_limit: int = 131072,
+    ctx_limit: int = 32768,
     local_only: bool = False,
     default_provider: Optional[str] = None,
+    fallback_model: str = "qwen2.5-coder:3b",
 ) -> Tuple[str, str]:
     cfg_dir = OPENCODE_CONFIG_DIR
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -3448,11 +4313,12 @@ def sync_opencode_v2_config(
 
     if backend in ("llamacpp", "both"):
         lc_models = get_installed_llamacpp_models()
+        out_limit = min(32768, max(4096, ctx_limit // 2))
         if lc_models or backend == "llamacpp":
             models_map = {
-                mid: {"name": f"{mid} (llama.cpp)", "limit": {"context": ctx_limit, "output": 32768}}
+                mid: {"name": f"{mid} (llama.cpp)", "limit": {"context": ctx_limit, "output": out_limit}}
                 for mid in lc_models
-            } or {"default": {"name": "Local llama-server", "limit": {"context": ctx_limit, "output": 32768}}}
+            } or {"default": {"name": "Local llama-server", "limit": {"context": ctx_limit, "output": out_limit}}}
 
             providers["llama.cpp"] = {
                 "package": "@opencode/ai/providers/openai-compatible",
@@ -3497,7 +4363,7 @@ def sync_opencode_v2_config(
         if prev_pid == "ollama" and prev_mid in ol_models:
             chosen_model = prev_mid
         else:
-            chosen_model = ol_models[0] if ol_models else "flint:40b"
+            chosen_model = ol_models[0] if ol_models else fallback_model
 
     cfg["providers"] = providers
     cfg["model"] = {"providerID": chosen_provider, "model": chosen_model}
@@ -3858,7 +4724,7 @@ def configure_linux_amd_ttm_104gb(ram_gb: float, from_setup: bool = False) -> No
 
     if pool_oversized_live or has_oversized_pool_cfg:
         print("\n  [ISSUE DETECTED] TTM page_pool_size is set too high!")
-        print("    ttm.pages_limit controls max GPU allocation (keep at 104 GiB), while")
+        print(f"    ttm.pages_limit controls max GPU allocation (keep at {target_gib} GiB), while")
         print("    ttm.page_pool_size only caches ALREADY-FREED GPU pages hidden from MemAvailable.")
         print("    Keeping page_pool_size at 4 GiB (1048576 pages) prevents freed models from leaving RAM stuck.")
 
@@ -4013,53 +4879,66 @@ def fetch_hf_gguf_repos(query: str = "", sort: str = "trendingScore") -> List[Di
 
 
 def get_curated_packs(ram_gb: float, backend: str, hw_profile: Optional[Dict] = None) -> List[Tuple[str, List[Dict]]]:
-    """Returns curated model packs matched to the system's detected memory/VRAM tier, with a dynamic [Recommended] tag."""
+    """Returns curated model packs matched to the system's detected VRAM/unified/RAM tier, with a dynamic [Recommended] tag."""
     hw = hw_profile or {}
-    eff_mem = float(hw.get("effective_mem_gb", ram_gb) or ram_gb)
-    budget = max(eff_mem, ram_gb) if hw.get("is_unified", False) else eff_mem
+    is_unified = bool(hw.get("is_unified", False))
+    vram_gb = float(hw.get("vram_gb", 0.0) or 0.0)
+    fast_mem = float(hw.get("fast_gpu_mem_gb", 0.0) or 0.0)
+    if fast_mem <= 0:
+        fast_mem = ram_gb if (is_unified or vram_gb <= 0) else vram_gb
+    # Discrete GPUs recommend based on dedicated VRAM (100% GPU speed), while unified/CPU use RAM budget
+    rec_mem = ram_gb if (is_unified or hw.get("gpu_vendor") == "cpu" or vram_gb <= 0) else vram_gb
+    max_avail = max(ram_gb, vram_gb)
 
     raw_packs: List[Tuple[int, str, List[Dict]]] = [
-        (0, "Ultra-Light / Edge Pack (~4.5 GB) — >=8 GiB RAM or CPU-only", [
+        (0, "Ultra-Light / Edge Pack (~4.5 GB) — 4–8 GiB VRAM, 8 GiB RAM, or CPU-only", [
             {"ollama": "qwen2.5-coder:3b", "hf": "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF", "quant": "Q4_K_M", "alias": "qwen2.5-coder-3b"},
             {"ollama": "gemma3:4b", "hf": "unsloth/gemma-3-4b-it-GGUF", "quant": "Q4_K_M", "alias": "gemma3-4b"},
         ])
     ]
-    if ram_gb >= 12:
-        raw_packs.append((12, "Starter Local Pack (~10 GB) — >=16 GiB RAM", [
+    if max_avail >= 10:
+        raw_packs.append((12, "Starter Local Pack (~10 GB) — 10–16 GiB VRAM or >=16 GiB RAM", [
             {"ollama": "gemma4:12b", "hf": "unsloth/gemma-4-12B-it-GGUF", "quant": "Q4_K_M", "alias": "gemma4-12b"},
             {"ollama": "qwen3.5:9b", "hf": "unsloth/Qwen3.5-9B-GGUF", "quant": "Q4_K_M", "alias": "qwen3.5-9b"},
         ]))
-    if ram_gb >= 28:
-        raw_packs.append((28, "Midrange Coding Pack (~36 GB) — >=32 GiB RAM", [
+    if max_avail >= 16:
+        raw_packs.append((20, "Enthusiast GPU Coding Pack (~16 GB) — 16–24 GiB VRAM or >=24 GiB RAM", [
+            {"ollama": "qwen2.5-coder:14b", "hf": "Qwen/Qwen2.5-Coder-14B-Instruct-GGUF", "quant": "Q4_K_M", "alias": "qwen2.5-coder-14b"},
+            {"ollama": "gemma4:12b", "hf": "unsloth/gemma-4-12B-it-GGUF", "quant": "Q4_K_M", "alias": "gemma4-12b"},
+        ]))
+    if max_avail >= 28:
+        raw_packs.append((28, "Midrange Coding Pack (~36 GB) — >=32 GiB VRAM or Unified RAM", [
             {"ollama": "qwen3.6:35b", "hf": "unsloth/Qwen3.6-35B-A3B-GGUF", "quant": "UD-Q4_K_XL", "alias": "qwen3.6-35b"},
             {"ollama": "qwen3.8:27b", "hf": "unsloth/Qwen3.8-27B-GGUF", "quant": "Q4_K_M", "alias": "qwen3.8-27b"},
         ]))
-    if ram_gb >= 60:
-        raw_packs.append((60, "High-RAM MoE Frontier Pack (~133 GB) — >=64 GiB RAM", [
+    if max_avail >= 60:
+        raw_packs.append((60, "High-RAM MoE Frontier Pack (~133 GB) — >=64 GiB VRAM or Unified RAM", [
             {"ollama": "flint:40b", "hf": None, "quant": "Q4_K_M", "alias": "flint-40b"},
             {"ollama": "qwen3-coder-next", "hf": "unsloth/Qwen3-Coder-Next-GGUF", "quant": "UD-Q4_K_XL", "alias": "qwen3-coder-next"},
             {"ollama": "qwen3.6:35b", "hf": "unsloth/Qwen3.6-35B-A3B-GGUF", "quant": "UD-Q4_K_XL", "alias": "qwen3.6-35b"},
             {"ollama": "gemma4:26b", "hf": "unsloth/gemma-4-26B-A4B-it-GGUF", "quant": "Q4_K_M", "alias": "gemma4-26b"},
         ]))
-        raw_packs.append((61, "NVIDIA Nemotron Local Pack (~98 GB) — >=64 GiB RAM", [
+        raw_packs.append((61, "Nemotron Reasoning Pack (~98 GB) — >=64 GiB VRAM or Unified RAM", [
             {"ollama": "nemotron-3.5-lightning:30b", "hf": "unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF", "quant": "Q4_K_M", "alias": "nemotron-3.5-lightning-30b"},
             {"ollama": "nemotron-cascade-2:30b", "hf": None, "quant": "Q4_K_M", "alias": "nemotron-cascade-2-30b"},
             {"ollama": "nemotron3:33b", "hf": "unsloth/NVIDIA-Nemotron-3-Nano-Omni-30B-A3B-Reasoning-GGUF", "quant": "Q4_K_M", "alias": "nemotron3-omni-33b"},
             {"ollama": "nemotron-3.5-bolt", "hf": "unsloth/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-GGUF", "quant": "Q2_K", "alias": "nemotron-3.5-bolt"},
         ]))
-    if ram_gb >= 110:
-        raw_packs.append((110, "Flagship 120B Pack (~150 GB) — >=120 GiB RAM", [
+    if max_avail >= 110:
+        raw_packs.append((110, "Flagship 120B Pack (~150 GB) — >=120 GiB VRAM or Unified RAM", [
             {"ollama": "nemotron-3.5-super:120b", "hf": "unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF", "quant": "Q4_K_M", "alias": "nemotron-3.5-super-120b"},
             {"ollama": "gpt-oss:120b", "hf": "unsloth/gpt-oss-120b-GGUF", "quant": "Q4_K_M", "alias": "gpt-oss-120b"},
         ]))
 
-    # Pick the best matching tier for the detected hardware budget
+    # Pick the best matching tier for the detected hardware's fast memory budget
     rec_tier = 0
-    if budget >= 56 and ram_gb >= 60:
+    if rec_mem >= 60 and max_avail >= 60:
         rec_tier = 60
-    elif budget >= 24 and ram_gb >= 28:
+    elif rec_mem >= 28 and max_avail >= 28:
         rec_tier = 28
-    elif budget >= 11 and ram_gb >= 12:
+    elif rec_mem >= 16 and max_avail >= 16:
+        rec_tier = 20
+    elif rec_mem >= 10 and max_avail >= 10:
         rec_tier = 12
 
     packs: List[Tuple[str, List[Dict]]] = []
@@ -4067,6 +4946,119 @@ def get_curated_packs(ram_gb: float, backend: str, hw_profile: Optional[Dict] = 
         tag = " [Recommended]" if tier == rec_tier else ""
         packs.append((f"{label}{tag}", items))
     return packs
+
+
+def menu_hardware_tuning(
+    sys_info: Dict[str, str],
+    ram_gb: float,
+    gpu_vendor: str,
+    hw_profile: Dict,
+    hw_rec: Dict,
+    installs: Dict[str, List[Dict]],
+    state: Dict,
+) -> None:
+    """Hardware-adaptive accelerator inspection & tuning menu for ANY PC (NVIDIA, AMD, Apple Silicon, Intel, CPU)."""
+    # On Linux AMD unified APUs (or if TTM tweaks are already present), offer the full TTM menu directly or alongside general info
+    is_linux_amd_unified = (
+        sys_info["os"] == "linux"
+        and gpu_vendor == "amd"
+        and (hw_profile.get("is_unified", False) or _has_linux_amd_ttm_tweaks())
+    )
+
+    while True:
+        print("\n" + "=" * 78)
+        print("  Hardware Detection & Accelerator Tuning")
+        print("=" * 78)
+        print(f"  OS / Arch       : {sys_info['os']} ({sys_info['distro']}, {sys_info['arch']})")
+        print(f"  CPU             : {hw_profile.get('physical_cores', '?')} physical cores / {hw_profile.get('cpu_threads', '?')} threads")
+        print(f"  System RAM      : {ram_gb} GiB")
+        print(f"  Primary GPU     : {hw_profile.get('gpu_label', gpu_vendor)}")
+        all_gpus = hw_profile.get("all_gpus") or []
+        if len(all_gpus) > 1:
+            print("  All GPUs Found  :")
+            for idx, g in enumerate(all_gpus, 1):
+                kind = "Unified" if g.get("is_unified") else f"{g.get('vram_gb', 0.0)} GiB VRAM"
+                print(f"    {idx}) [{g['vendor']}] {g['name']} ({kind})")
+        print(f"  Accelerator     : {hw_profile.get('accel_backend', gpu_vendor)}")
+        print(f"  Active Config   : ctx={state.get('ctx_size', hw_rec['ctx_size'])}, kv={state.get('kv_type', hw_rec['kv_type'])}")
+        print(f"  Recommended     : ctx={hw_rec['ctx_size']}, kv={hw_rec['kv_type']}, flash_attn={'on' if hw_rec['flash_attn'] else 'off'}")
+
+        if hw_profile.get("driver_warning"):
+            print(f"\n  [WARNING] {hw_profile['driver_warning']}")
+
+        if gpu_vendor == "apple_silicon":
+            wired = run_capture(["sysctl", "-n", "iogpu.wired_limit_mb"])
+            if wired and wired.isdigit():
+                w_mb = int(wired)
+                w_str = f"{w_mb / 1024:.1f} GiB ({w_mb} MB)" if w_mb > 0 else "macOS default (~75% RAM)"
+                print(f"  Metal Wired Cap : {w_str}")
+
+        print("-" * 78)
+        print("  1) Re-apply hardware-recommended context, KV cache & engine settings now")
+        if is_linux_amd_unified:
+            t_gib = get_amd_ttm_target_gib(ram_gb)
+            print(f"  2) Configure Linux AMD Unified Memory ({t_gib} GiB ttm.pages_limit + 4 GiB Pool Cap / Live Drain)")
+        elif gpu_vendor == "nvidia" and hw_profile.get("has_cuda"):
+            print("  2) Show live NVIDIA GPU & VRAM telemetry (nvidia-smi)")
+        elif gpu_vendor == "apple_silicon":
+            print("  2) Show Apple Silicon Metal wired memory tuning guidance")
+        elif gpu_vendor in ("amd", "intel") and hw_profile.get("has_vulkan"):
+            print("  2) Show detected Vulkan / GPU devices")
+        print("  0) Back")
+        ch = input("  Choose: ").strip()
+
+        if ch == "0" or not ch:
+            return
+        elif ch == "1":
+            state["ctx_size"] = hw_rec["ctx_size"]
+            state["kv_type"] = hw_rec["kv_type"]
+            state["hardware_fingerprint"] = get_hardware_fingerprint(sys_info, ram_gb, hw_profile)
+            save_state(state)
+            backend = state.get("backend", "both")
+            if backend in ("ollama", "both") and installs.get("ollama"):
+                configure_ollama_env(
+                    sys_info,
+                    gpu_vendor,
+                    ctx_size=hw_rec["ctx_size"],
+                    kv_type=hw_rec["kv_type"],
+                    keep_alive=state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE),
+                    hw_profile=hw_profile,
+                )
+            if backend in ("llamacpp", "both") and installs.get("llamacpp"):
+                configure_and_start_llama_server(
+                    sys_info,
+                    installs["llamacpp"],
+                    ctx_size=hw_rec["ctx_size"],
+                    kv_type=hw_rec["kv_type"],
+                    gpu_vendor=gpu_vendor,
+                    hw_profile=hw_profile,
+                )
+            if (OPENCODE_CONFIG_DIR / "opencode.json").exists():
+                sync_opencode_v2_config(
+                    backend=backend,
+                    ctx_limit=hw_rec["ctx_size"],
+                    local_only=state.get("local_only", False),
+                    default_provider=state.get("default_provider", "ollama"),
+                    fallback_model=hw_rec["default_fallback_model"],
+                )
+            print("  Applied hardware-recommended settings!")
+        elif ch == "2":
+            if is_linux_amd_unified:
+                configure_linux_amd_ttm_104gb(ram_gb)
+            elif gpu_vendor == "nvidia" and hw_profile.get("has_cuda"):
+                smi = _find_nvidia_smi()
+                if smi:
+                    run_cmd([smi], check=False)
+            elif gpu_vendor == "apple_silicon":
+                target_mb = int(ram_gb * 0.85 * 1024)
+                print("\n  Apple Silicon Metal Unified Memory:")
+                print("    By default macOS caps GPU wired memory at ~75% of RAM.")
+                print(f"    To raise it temporarily until reboot (~85% = {target_mb} MB), run:")
+                print(f"      sudo sysctl iogpu.wired_limit_mb={target_mb}")
+                print("    To restore default:")
+                print("      sudo sysctl iogpu.wired_limit_mb=0")
+            elif gpu_vendor in ("amd", "intel") and shutil.which("vulkaninfo"):
+                run_cmd(["vulkaninfo", "--summary"], check=False)
 
 
 # ==============================================================================
@@ -4079,37 +5071,97 @@ def menu_install_stack(
     gpu_vendor: str,
     state: Dict,
     hw_profile: Optional[Dict] = None,
+    express_mode: bool = False,
 ) -> None:
     hw = hw_profile or detect_hardware_profile(sys_info, ram_gb, gpu_vendor)
     rec = recommend_hardware_defaults(ram_gb, gpu_vendor, hw)
+    tier, tier_desc = get_pc_capability_summary(ram_gb, gpu_vendor, hw)
 
-    print("\n--- Install & Set Up Stack (Existing Components Will Be Updated, Not Duplicated) ---")
-    print(f"  Detected Hardware: {hw['gpu_label']} | {ram_gb} GiB RAM | Recommended ctx: {rec['ctx_size']}")
-    print("1) Choose Inference Engine(s):")
-    print("  1) Ollama only (easiest service, auto-discover in OpenCode)")
-    print("  2) llama.cpp (llama-server) only (lowest overhead, custom GGUF & high-VRAM/unified tuning)")
-    print("  3) Both Ollama + llama.cpp (shared 0-duplicate model files!) [Recommended]")
-    b_ch = input("Select [1-3] (default 3): ").strip() or "3"
-    backend = {"1": "ollama", "2": "llamacpp", "3": "both"}.get(b_ch, "both")
-    default_provider = "llama.cpp" if backend == "llamacpp" else "ollama"
+    print("\n" + "=" * 80)
+    print(f"  {ui_bold('Install & Set Up Your Private Local AI Stack')}")
+    print("=" * 80)
+    print(f"  Your PC     : {hw['gpu_label']} | {ram_gb} GiB RAM | {get_free_disk_gb()} GiB free disk")
+    print(f"  PC Rating   : {ui_cyan(tier)} — {tier_desc}")
 
-    print("\n2) Choose OpenCode Interface:")
-    print("  1) OpenCode CLI (terminal)")
-    print("  2) OpenCode Desktop (GUI)")
-    print("  3) Both CLI + Desktop GUI [Recommended]")
-    u_ch = input("Select [1-3] (default 3): ").strip() or "3"
-    ui = {"1": "cli", "2": "gui", "3": "both"}.get(u_ch, "both")
+    if not check_internet_connection():
+        print(f"\n  {ui_yellow('[OFFLINE WARNING]')} Could not reach github.com / ollama.com.")
+        print("  An internet connection is needed to download apps and AI models for the first time.")
+        if not prompt_yes_no("  Continue anyway?", default=False):
+            return
 
-    ctx_input = input(f"\nContext length in tokens [Enter for hardware-recommended {rec['ctx_size']}]: ").strip()
-    ctx_size = int(ctx_input) if (ctx_input.isdigit() and int(ctx_input) >= 2048) else rec["ctx_size"]
-    kv_type = (
-        "f16"
-        if (rec["offer_f16_kv"] and prompt_yes_no("Use unquantized f16 KV cache (best quality for >=128 GiB RAM)?", default=True))
-        else rec["kv_type"]
-    )
-    local_only = prompt_yes_no("Lock OpenCode to local models only (hide built-in cloud models)?", default=False)
-    auto_unload = prompt_yes_no("Auto-unload models from GPU/RAM immediately when OpenCode exits?", default=True)
-    ollama_keep_alive = state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE)
+    if not express_mode:
+        print("\n  How would you like to set up?")
+        print(f"    1) {ui_green('Express Setup [Recommended for Beginners]')} — 1-click automatic setup for your PC")
+        print("    2) Custom / Advanced Setup                  — Choose engines, context size & options manually")
+        print("    0) Back")
+        mode_ch = input("  Choose [1/2/0] (default 1): ").strip() or "1"
+        if mode_ch == "0":
+            return
+        express_mode = (mode_ch == "1")
+
+    if express_mode:
+        backend = "both"
+        default_provider = "ollama"
+        ui = "both"
+        ctx_size = rec["ctx_size"]
+        kv_type = rec["kv_type"]
+        local_only = False
+        auto_unload = True
+        ollama_keep_alive = state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE)
+
+        packs = get_curated_packs(ram_gb, backend, hw_profile=hw)
+        rec_pack_idx = next((idx for idx, (lbl, _) in enumerate(packs) if "[Recommended]" in lbl), 0)
+        rec_pack_label, rec_pack_items = packs[rec_pack_idx]
+        rec_model_names = ", ".join(x["ollama"] or x["alias"] for x in rec_pack_items)
+
+        print(f"\n  {ui_bold('Express Setup Plan (Tailored to Your PC):')}")
+        print("    • AI Assistant App  : OpenCode Desktop (GUI) + Terminal CLI")
+        print("    • AI Engines        : Ollama + llama.cpp (shares model files once — 0 duplicates)")
+        print(f"    • Memory Settings   : {ctx_size:,} token memory, {kv_type} cache, Auto-Unload when you close OpenCode")
+        print(f"    • Starter AI Models : {rec_pack_label}")
+        print(f"                          ({rec_model_names})")
+        if sys_info["os"] == "linux" and gpu_vendor == "amd" and ram_gb >= 16 and hw.get("is_unified", False):
+            t_gib = get_amd_ttm_target_gib(ram_gb)
+            print(f"    • AMD GPU Memory    : Optional Linux unified memory unlock (up to {t_gib} GiB)")
+
+        if not prompt_yes_no("\n  Start Express Setup now?", default=True):
+            print("  Setup cancelled.")
+            return
+
+        download_rec_pack = prompt_yes_no(
+            f"  Download the recommended AI model pack now ({rec_model_names})?",
+            default=True,
+        )
+        if download_rec_pack and not check_disk_space_for_pack(rec_pack_label):
+            download_rec_pack = False
+        selected_pack_items = rec_pack_items if download_rec_pack else []
+    else:
+        print("\n1) Choose AI Engine(s) (runs AI models behind the scenes):")
+        print("  1) Ollama only    — Simplest setup, great all-around compatibility")
+        print("  2) llama.cpp only — Lightweight, direct GGUF model runner")
+        print("  3) Both Ollama + llama.cpp (shares files once, 0 duplicates!) [Recommended]")
+        b_ch = input("Select [1-3] (default 3): ").strip() or "3"
+        backend = {"1": "ollama", "2": "llamacpp", "3": "both"}.get(b_ch, "both")
+        default_provider = "llama.cpp" if backend == "llamacpp" else "ollama"
+
+        print("\n2) Choose OpenCode App Interface:")
+        print("  1) Terminal App (CLI)")
+        print("  2) Visual Desktop App (GUI)")
+        print("  3) Both Desktop App + Terminal CLI [Recommended]")
+        u_ch = input("Select [1-3] (default 3): ").strip() or "3"
+        ui = {"1": "cli", "2": "gui", "3": "both"}.get(u_ch, "both")
+
+        ctx_input = input(f"\nContext length (AI short-term memory) [Enter for auto-recommended {rec['ctx_size']}]: ").strip()
+        ctx_size = int(ctx_input) if (ctx_input.isdigit() and int(ctx_input) >= 2048) else rec["ctx_size"]
+        kv_type = (
+            "f16"
+            if (rec["offer_f16_kv"] and prompt_yes_no("Use unquantized f16 KV cache (best quality for >=128 GiB RAM)?", default=True))
+            else rec["kv_type"]
+        )
+        local_only = prompt_yes_no("Lock OpenCode to 100% offline/local models only (hide built-in cloud models)?", default=False)
+        auto_unload = prompt_yes_no("Automatically free GPU/RAM memory whenever you close OpenCode?", default=True)
+        ollama_keep_alive = state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE)
+        selected_pack_items = None
 
     state.update({
         "backend": backend,
@@ -4120,6 +5172,7 @@ def menu_install_stack(
         "local_only": local_only,
         "auto_unload_on_exit": auto_unload,
         "ollama_keep_alive": ollama_keep_alive,
+        "hardware_fingerprint": get_hardware_fingerprint(sys_info, ram_gb, hw),
     })
     save_state(state)
 
@@ -4127,11 +5180,14 @@ def menu_install_stack(
 
     if sys_info["os"] == "linux" and gpu_vendor == "amd" and ram_gb >= 16 and hw.get("is_unified", False):
         target_gib = get_amd_ttm_target_gib(ram_gb)
-        if prompt_yes_no(f"\nConfigure Linux AMD unified GPU memory (up to {target_gib} GiB ttm.pages_limit, 4 GiB TTM pool cap)?", default=True):
+        if prompt_yes_no(f"\nConfigure Linux AMD unified GPU memory (unlocks up to {target_gib} GiB for AI models)?", default=True):
             configure_linux_amd_ttm_104gb(ram_gb, from_setup=True)
 
     if backend in ("ollama", "both"):
-        install_or_update_ollama(sys_info, gpu_vendor, installs["ollama"], ctx_size=ctx_size, kv_type=kv_type, keep_alive=ollama_keep_alive)
+        install_or_update_ollama(
+            sys_info, gpu_vendor, installs["ollama"],
+            ctx_size=ctx_size, kv_type=kv_type, keep_alive=ollama_keep_alive, hw_profile=hw,
+        )
         ensure_ollama_running(sys_info)
 
     if backend in ("llamacpp", "both"):
@@ -4142,52 +5198,69 @@ def menu_install_stack(
     if ui in ("gui", "both"):
         install_or_update_opencode_desktop(sys_info, installs["opencode_desktop"])
 
-    packs = get_curated_packs(ram_gb, backend, hw_profile=hw)
-    rec_idx = next((idx for idx, (lbl, _) in enumerate(packs, 1) if "[Recommended]" in lbl), 1)
-    print(f"\n3) Select Free Frontier Model Pack (RAM: {ram_gb} GiB, {hw['gpu_label']} — skips already-downloaded models):")
-    for i, (label, items) in enumerate(packs, 1):
-        names = ", ".join(x["ollama"] or x["alias"] for x in items)
-        print(f"  {i}) {label}\n       {names}")
-    print(f"  {len(packs) + 1}) Skip downloading models now")
-    p_ch = input(f"Select [1-{len(packs) + 1}] (default {rec_idx}): ").strip() or str(rec_idx)
+    if selected_pack_items is None:
+        packs = get_curated_packs(ram_gb, backend, hw_profile=hw)
+        rec_idx = next((idx for idx, (lbl, _) in enumerate(packs, 1) if "[Recommended]" in lbl), 1)
+        print(f"\n3) Select Free AI Model Pack (RAM: {ram_gb} GiB, {hw['gpu_label']} — skips already-downloaded models):")
+        for i, (label, items) in enumerate(packs, 1):
+            names = ", ".join(x["ollama"] or x["alias"] for x in items)
+            print(f"  {i}) {label}\n       {names}")
+        print(f"  {len(packs) + 1}) Skip downloading models now")
+        p_ch = input(f"Select [1-{len(packs) + 1}] (default {rec_idx}): ").strip() or str(rec_idx)
 
-    if p_ch.isdigit() and 1 <= int(p_ch) <= len(packs):
-        for item in packs[int(p_ch) - 1][1]:
-            if backend == "llamacpp" and not item["hf"]:
-                print(f"  Skipping {item['ollama']} (Ollama-only tag; no HF repo mapping).")
-                continue
-            download_and_link_model(
-                sys_info, backend,
-                ollama_tag=item["ollama"],
-                hf_repo=item["hf"] if backend == "llamacpp" else None,
-                hf_quant=item["quant"],
-                alias=item["alias"],
-            )
+        selected_pack_items = []
+        if p_ch.isdigit() and 1 <= int(p_ch) <= len(packs):
+            chosen_label, chosen_items = packs[int(p_ch) - 1]
+            if check_disk_space_for_pack(chosen_label):
+                selected_pack_items = chosen_items
+
+    for item in selected_pack_items:
+        if backend == "llamacpp" and not item["hf"]:
+            print(f"  Skipping {item['ollama']} (Ollama-only tag; no HF repo mapping).")
+            continue
+        download_and_link_model(
+            sys_info, backend,
+            ollama_tag=item["ollama"],
+            hf_repo=item["hf"] if backend == "llamacpp" else None,
+            hf_quant=item["quant"],
+            alias=item["alias"],
+        )
 
     if backend in ("llamacpp", "both"):
         sync_shared_models_between_engines(backend)
         installs = detect_component_installs(sys_info)
-        configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+        configure_and_start_llama_server(
+            sys_info, installs["llamacpp"],
+            ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor, hw_profile=hw,
+        )
 
-    sync_opencode_v2_config(
+    chosen_provider, chosen_model = sync_opencode_v2_config(
         backend=backend,
         ctx_limit=ctx_size,
         local_only=local_only,
         default_provider=default_provider,
+        fallback_model=rec["default_fallback_model"],
     )
     if auto_unload:
-        print("\n==> Enabling OpenCode exit auto-unload watcher...")
+        print("\n==> Enabling automatic memory cleanup when OpenCode closes...")
         install_and_start_opencode_reaper(sys_info)
     else:
         stop_and_remove_opencode_reaper(sys_info, delete_files=False)
 
     audit_and_cleanup_duplicates(sys_info, backend)
-    print("\nSetup complete!")
+    print_getting_started_guide(sys_info, ui=ui, default_provider=chosen_provider, default_model=chosen_model)
 
 
-def menu_switch_engine(sys_info: Dict[str, str], gpu_vendor: str, installs: Dict[str, List[Dict]], state: Dict) -> None:
-    ctx_size = state.get("ctx_size", 131072)
-    kv_type = state.get("kv_type", "q8_0")
+def menu_switch_engine(
+    sys_info: Dict[str, str],
+    gpu_vendor: str,
+    installs: Dict[str, List[Dict]],
+    state: Dict,
+    hw_profile: Optional[Dict] = None,
+) -> None:
+    hw_rec = recommend_hardware_defaults(get_ram_gb(), gpu_vendor, hw_profile)
+    ctx_size = state.get("ctx_size", hw_rec["ctx_size"])
+    kv_type = state.get("kv_type", hw_rec["kv_type"])
     local_only = state.get("local_only", False)
     reaper_active = opencode_reaper_running(sys_info)
     loaded_ol = [m.get("name", "") for m in get_loaded_ollama_models() if m.get("name")]
@@ -4230,7 +5303,7 @@ def menu_switch_engine(sys_info: Dict[str, str], gpu_vendor: str, installs: Dict
         state["backend"] = "ollama"
         state["default_provider"] = "ollama"
         save_state(state)
-        sync_opencode_v2_config(backend="ollama", ctx_limit=ctx_size, local_only=local_only, default_provider="ollama")
+        sync_opencode_v2_config(backend="ollama", ctx_limit=ctx_size, local_only=local_only, default_provider="ollama", fallback_model=hw_rec["default_fallback_model"])
         print("  Switched to Ollama ONLY.")
 
     elif s_ch == "2":
@@ -4241,11 +5314,11 @@ def menu_switch_engine(sys_info: Dict[str, str], gpu_vendor: str, installs: Dict
         # Link any Ollama blobs into ~/llama-models BEFORE stopping Ollama
         sync_shared_models_between_engines("llamacpp")
         stop_ollama(sys_info)
-        configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+        configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor, hw_profile=hw_profile)
         state["backend"] = "llamacpp"
         state["default_provider"] = "llama.cpp"
         save_state(state)
-        sync_opencode_v2_config(backend="llamacpp", ctx_limit=ctx_size, local_only=local_only, default_provider="llama.cpp")
+        sync_opencode_v2_config(backend="llamacpp", ctx_limit=ctx_size, local_only=local_only, default_provider="llama.cpp", fallback_model=hw_rec["default_fallback_model"])
         print("  Switched to llama.cpp ONLY.")
 
     elif s_ch == "3":
@@ -4255,13 +5328,13 @@ def menu_switch_engine(sys_info: Dict[str, str], gpu_vendor: str, installs: Dict
         print("\n==> Enabling BOTH Ollama + llama.cpp (shared GGUF store)...")
         ensure_ollama_running(sys_info)
         sync_shared_models_between_engines("both")
-        configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+        configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor, hw_profile=hw_profile)
         dp = input("  Default provider in OpenCode? [1] Ollama  [2] llama.cpp (default 1): ").strip()
         default_provider = "llama.cpp" if dp == "2" else "ollama"
         state["backend"] = "both"
         state["default_provider"] = default_provider
         save_state(state)
-        sync_opencode_v2_config(backend="both", ctx_limit=ctx_size, local_only=local_only, default_provider=default_provider)
+        sync_opencode_v2_config(backend="both", ctx_limit=ctx_size, local_only=local_only, default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
         print(f"  Both engines running! Default OpenCode provider: {default_provider}.")
         print("  Tip: Inside OpenCode, use /models to switch between Ollama and llama.cpp models anytime.")
 
@@ -4280,7 +5353,7 @@ def menu_switch_engine(sys_info: Dict[str, str], gpu_vendor: str, installs: Dict
             ensure_ollama_running(sys_info)
         if default_provider == "llama.cpp" and not llama_server_up():
             sync_shared_models_between_engines("both" if installs["ollama"] else "llamacpp")
-            configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+            configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor, hw_profile=hw_profile)
         cur_backend = state.get("backend", "both")
         if cur_backend == "ollama" and default_provider == "llama.cpp":
             cur_backend = "both"
@@ -4289,10 +5362,10 @@ def menu_switch_engine(sys_info: Dict[str, str], gpu_vendor: str, installs: Dict
         state["backend"] = cur_backend
         state["default_provider"] = default_provider
         save_state(state)
-        sync_opencode_v2_config(backend=cur_backend, ctx_limit=ctx_size, local_only=local_only, default_provider=default_provider)
+        sync_opencode_v2_config(backend=cur_backend, ctx_limit=ctx_size, local_only=local_only, default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
 
     elif s_ch == "5":
-        unload_all_loaded_models(sys_info, gpu_vendor, installs, state)
+        unload_all_loaded_models(sys_info, gpu_vendor, installs, state, hw_profile=hw_profile)
 
     elif s_ch == "6":
         if reaper_active:
@@ -4311,10 +5384,10 @@ def menu_switch_engine(sys_info: Dict[str, str], gpu_vendor: str, installs: Dict
                 state["ollama_keep_alive"] = new_ka
                 save_state(state)
                 if new_ka != cur_ka:
-                    configure_ollama_env(sys_info, gpu_vendor, ctx_size=ctx_size, kv_type=kv_type, keep_alive=new_ka)
+                    configure_ollama_env(sys_info, gpu_vendor, ctx_size=ctx_size, kv_type=kv_type, keep_alive=new_ka, hw_profile=hw_profile)
             if loaded_ol or loaded_lc:
                 if prompt_yes_no("  Also unload currently loaded model(s) right now?", default=True):
-                    unload_all_loaded_models(sys_info, gpu_vendor, installs, state)
+                    unload_all_loaded_models(sys_info, gpu_vendor, installs, state, hw_profile=hw_profile)
 
     elif s_ch == "7":
         print("\n==> Stopping both Ollama and llama-server...")
@@ -4323,10 +5396,16 @@ def menu_switch_engine(sys_info: Dict[str, str], gpu_vendor: str, installs: Dict
         print("  Both services stopped.")
 
 
-def menu_update_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict) -> None:
+def menu_update_stack(
+    sys_info: Dict[str, str],
+    gpu_vendor: str,
+    state: Dict,
+    hw_profile: Optional[Dict] = None,
+) -> None:
+    hw_rec = recommend_hardware_defaults(get_ram_gb(), gpu_vendor, hw_profile)
     backend = state.get("backend", "both")
-    ctx_size = state.get("ctx_size", 131072)
-    kv_type = state.get("kv_type", "q8_0")
+    ctx_size = state.get("ctx_size", hw_rec["ctx_size"])
+    kv_type = state.get("kv_type", hw_rec["kv_type"])
     default_provider = state.get("default_provider", "ollama")
     ollama_keep_alive = state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE)
 
@@ -4346,12 +5425,18 @@ def menu_update_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict) ->
             return
         elif ch == "1":
             if installs["ollama"] or backend in ("ollama", "both"):
-                install_or_update_ollama(sys_info, gpu_vendor, installs["ollama"], ctx_size=ctx_size, kv_type=kv_type, keep_alive=ollama_keep_alive)
+                install_or_update_ollama(
+                    sys_info, gpu_vendor, installs["ollama"],
+                    ctx_size=ctx_size, kv_type=kv_type, keep_alive=ollama_keep_alive, hw_profile=hw_profile,
+                )
             if installs["llamacpp"] or backend in ("llamacpp", "both"):
-                install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"])
+                install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"], hw_profile=hw_profile)
                 sync_shared_models_between_engines(backend)
                 if backend in ("llamacpp", "both"):
-                    configure_and_start_llama_server(sys_info, detect_component_installs(sys_info)["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+                    configure_and_start_llama_server(
+                        sys_info, detect_component_installs(sys_info)["llamacpp"],
+                        ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor, hw_profile=hw_profile,
+                    )
             if installs["opencode_cli"]:
                 install_or_update_opencode_cli(sys_info, installs["opencode_cli"])
             if installs["opencode_desktop"]:
@@ -4361,6 +5446,7 @@ def menu_update_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict) ->
                 ctx_limit=ctx_size,
                 local_only=state.get("local_only", False),
                 default_provider=default_provider,
+                fallback_model=hw_rec["default_fallback_model"],
             )
             if state.get("auto_unload_on_exit", True):
                 install_and_start_opencode_reaper(sys_info)
@@ -4370,17 +5456,24 @@ def menu_update_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict) ->
         elif ch == "3":
             install_or_update_opencode_desktop(sys_info, installs["opencode_desktop"])
         elif ch == "4":
-            install_or_update_ollama(sys_info, gpu_vendor, installs["ollama"], ctx_size=ctx_size, kv_type=kv_type, keep_alive=ollama_keep_alive)
+            install_or_update_ollama(
+                sys_info, gpu_vendor, installs["ollama"],
+                ctx_size=ctx_size, kv_type=kv_type, keep_alive=ollama_keep_alive, hw_profile=hw_profile,
+            )
         elif ch == "5":
-            install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"])
+            install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"], hw_profile=hw_profile)
             if backend in ("llamacpp", "both"):
                 sync_shared_models_between_engines(backend)
-                configure_and_start_llama_server(sys_info, detect_component_installs(sys_info)["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+                configure_and_start_llama_server(
+                    sys_info, detect_component_installs(sys_info)["llamacpp"],
+                    ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor, hw_profile=hw_profile,
+                )
                 sync_opencode_v2_config(
                     backend=backend,
                     ctx_limit=ctx_size,
                     local_only=state.get("local_only", False),
                     default_provider=default_provider,
+                    fallback_model=hw_rec["default_fallback_model"],
                 )
         elif ch == "6":
             ol_models = get_installed_ollama_models()
@@ -4395,12 +5488,16 @@ def menu_update_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict) ->
                         run_cmd(["ollama", "pull", m], check=False)
                 sync_res = sync_shared_models_between_engines(backend)
                 if backend in ("llamacpp", "both") and installs["llamacpp"] and (sync_res["removed_incompatible"] or sync_res["linked"]):
-                    configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor)
+                    configure_and_start_llama_server(
+                        sys_info, installs["llamacpp"],
+                        ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor, hw_profile=hw_profile,
+                    )
                 sync_opencode_v2_config(
                     backend=backend,
                     ctx_limit=ctx_size,
                     local_only=state.get("local_only", False),
                     default_provider=default_provider,
+                    fallback_model=hw_rec["default_fallback_model"],
                 )
             else:
                 print("  No Ollama models found to refresh.")
@@ -4413,15 +5510,16 @@ def menu_download_models(
     state: Dict,
     hw_profile: Optional[Dict] = None,
 ) -> None:
+    hw_rec = recommend_hardware_defaults(ram_gb, gpu_vendor, hw_profile)
     backend = state.get("backend", "both")
-    ctx_size = state.get("ctx_size", 32768)
+    ctx_size = state.get("ctx_size", hw_rec["ctx_size"])
 
     while True:
         print(f"\n--- Download Latest Models (Active Backend: {backend} | Shared Store) ---")
         print("  1) Browse NEWEST / TRENDING Ollama models (live internet)")
         print("  2) Browse TRENDING / NEWEST Hugging Face GGUF weights (live internet)")
         print("  3) Search Ollama OR Hugging Face by keyword (e.g. Nemotron, Qwen3.6, Gemma)")
-        print("  4) Pull curated hardware-matched Frontier / NVIDIA pack")
+        print("  4) Pull curated hardware-matched Model Pack")
         print("  5) Pull exact model tag or HF repo directly")
         print("  0) Back")
         ch = input("Select [0-5]: ").strip()
@@ -4470,7 +5568,10 @@ def menu_download_models(
                 print(f"  {i}) {label}\n       {', '.join(x['ollama'] or x['alias'] for x in items)}")
             p_ch = input(f"Select pack [1-{len(packs)}]: ").strip()
             if p_ch.isdigit() and 1 <= int(p_ch) <= len(packs):
-                for item in packs[int(p_ch) - 1][1]:
+                chosen_label, chosen_items = packs[int(p_ch) - 1]
+                if not check_disk_space_for_pack(chosen_label):
+                    continue
+                for item in chosen_items:
                     if backend == "llamacpp" and not item["hf"]:
                         continue
                     download_and_link_model(
@@ -4495,12 +5596,17 @@ def menu_download_models(
         if changed:
             if backend in ("llamacpp", "both"):
                 sync_shared_models_between_engines(backend)
-                configure_and_start_llama_server(sys_info, detect_component_installs(sys_info)["llamacpp"], ctx_size=ctx_size, kv_type=state.get("kv_type", "q8_0"), gpu_vendor=gpu_vendor)
+                configure_and_start_llama_server(
+                    sys_info, detect_component_installs(sys_info)["llamacpp"],
+                    ctx_size=ctx_size, kv_type=state.get("kv_type", hw_rec["kv_type"]),
+                    gpu_vendor=gpu_vendor, hw_profile=hw_profile,
+                )
             sync_opencode_v2_config(
                 backend=backend,
                 ctx_limit=ctx_size,
                 local_only=state.get("local_only", False),
                 default_provider=state.get("default_provider", "ollama"),
+                fallback_model=hw_rec["default_fallback_model"],
             )
 
 
@@ -4630,12 +5736,12 @@ def uninstall_ollama_component(sys_info: Dict[str, str], installs: List[Dict]) -
             if leftover.exists() or leftover.is_symlink():
                 _safe_remove_path(leftover)
     elif os_name == "darwin":
-        for k in ("OLLAMA_CONTEXT_LENGTH", "OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_KEEP_ALIVE", "OLLAMA_MAX_LOADED_MODELS"):
+        for k in ("OLLAMA_CONTEXT_LENGTH", "OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_KEEP_ALIVE", "OLLAMA_MAX_LOADED_MODELS", "OLLAMA_NUM_PARALLEL"):
             run_cmd(["launchctl", "unsetenv", k], check=False)
         if Path("/Applications/Ollama.app").exists():
             _safe_remove_path(Path("/Applications/Ollama.app"))
     elif os_name == "windows":
-        for k in ("OLLAMA_CONTEXT_LENGTH", "OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_KEEP_ALIVE", "OLLAMA_MAX_LOADED_MODELS", "OLLAMA_VULKAN", "OLLAMA_IGPU_ENABLE"):
+        for k in ("OLLAMA_CONTEXT_LENGTH", "OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_KEEP_ALIVE", "OLLAMA_MAX_LOADED_MODELS", "OLLAMA_VULKAN", "OLLAMA_IGPU_ENABLE", "OLLAMA_NUM_PARALLEL"):
             run_cmd(["powershell", "-NoProfile", "-Command", f"[Environment]::SetEnvironmentVariable('{k}', $null, 'User')"], check=False)
         la_env = os.environ.get("LOCALAPPDATA", "")
         if la_env:
@@ -4743,7 +5849,12 @@ def remove_llama_models_dir() -> None:
             _safe_remove_path(dl_dir, require_sudo_if_needed=False)
 
 
-def remove_opencode_configs_and_cache(sys_info: Dict[str, str], state: Dict) -> None:
+def remove_opencode_configs_and_cache(
+    sys_info: Dict[str, str],
+    state: Dict,
+    default_ctx: int = 32768,
+    default_kv: str = "q8_0",
+) -> None:
     """Removes OpenCode config, backups, sessions, cache, auto-unload watcher, and Stack Manager state."""
     print("\n==> Removing OpenCode configs, caches, auto-unload watcher & Stack Manager state...")
     stop_and_remove_opencode_reaper(sys_info, delete_files=True)
@@ -4751,21 +5862,26 @@ def remove_opencode_configs_and_cache(sys_info: Dict[str, str], state: Dict) -> 
         if d.exists():
             print(f"  Deleting {d} ({_format_bytes(_dir_size_bytes(d))})...")
             _safe_remove_path(d)
-    # Reset in-memory state to clean defaults (do not recreate .stack_manager.json)
+    # Reset in-memory state to hardware-matched clean defaults (do not recreate .stack_manager.json)
     state.clear()
     state.update({
         "backend": "both",
         "default_provider": "ollama",
         "ui": "both",
-        "ctx_size": 131072,
-        "kv_type": "q8_0",
+        "ctx_size": default_ctx,
+        "kv_type": default_kv,
         "local_only": False,
         "auto_unload_on_exit": True,
         "ollama_keep_alive": DEFAULT_OLLAMA_KEEP_ALIVE,
     })
 
 
-def menu_remove_specific_models(sys_info: Dict[str, str], gpu_vendor: str, state: Dict) -> None:
+def menu_remove_specific_models(
+    sys_info: Dict[str, str],
+    gpu_vendor: str,
+    state: Dict,
+    hw_profile: Optional[Dict] = None,
+) -> None:
     """Lets the user delete individual downloaded Ollama models or standalone llama-models folders."""
     ol_models = get_installed_ollama_models()
     mdir = get_llama_models_dir()
@@ -4822,6 +5938,7 @@ def menu_remove_specific_models(sys_info: Dict[str, str], gpu_vendor: str, state
             _safe_remove_path(target)
 
     backend = state.get("backend", "both")
+    hw_rec = recommend_hardware_defaults(get_ram_gb(), gpu_vendor, hw_profile)
     installs = detect_component_installs(sys_info)
     if backend in ("llamacpp", "both") or ol_removed:
         sync_shared_models_between_engines(backend)
@@ -4829,22 +5946,30 @@ def menu_remove_specific_models(sys_info: Dict[str, str], gpu_vendor: str, state
             configure_and_start_llama_server(
                 sys_info,
                 installs["llamacpp"],
-                ctx_size=state.get("ctx_size", 131072),
-                kv_type=state.get("kv_type", "q8_0"),
+                ctx_size=state.get("ctx_size", hw_rec["ctx_size"]),
+                kv_type=state.get("kv_type", hw_rec["kv_type"]),
                 gpu_vendor=gpu_vendor,
+                hw_profile=hw_profile,
             )
     if (OPENCODE_CONFIG_DIR / "opencode.json").exists():
         sync_opencode_v2_config(
             backend=backend,
-            ctx_limit=state.get("ctx_size", 131072),
+            ctx_limit=state.get("ctx_size", hw_rec["ctx_size"]),
             local_only=state.get("local_only", False),
             default_provider=state.get("default_provider", "ollama"),
+            fallback_model=hw_rec["default_fallback_model"],
         )
     print("  Selected model(s) removed.")
 
 
-def menu_uninstall_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict) -> None:
+def menu_uninstall_stack(
+    sys_info: Dict[str, str],
+    gpu_vendor: str,
+    state: Dict,
+    hw_profile: Optional[Dict] = None,
+) -> None:
     """Provides full AI stack wipe (including models) AND a selective component removal menu."""
+    hw_rec = recommend_hardware_defaults(get_ram_gb(), gpu_vendor, hw_profile)
     while True:
         installs = detect_component_installs(sys_info)
         ol_roots = _get_all_ollama_storage_roots(sys_info)
@@ -4911,7 +6036,7 @@ def menu_uninstall_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict)
             uninstall_opencode_desktop_component(sys_info, installs["opencode_desktop"])
             remove_ollama_model_stores(sys_info)
             remove_llama_models_dir()
-            remove_opencode_configs_and_cache(sys_info, state)
+            remove_opencode_configs_and_cache(sys_info, state, default_ctx=hw_rec["ctx_size"], default_kv=hw_rec["kv_type"])
             if revert_ttm:
                 revert_linux_amd_ttm_config()
 
@@ -4978,7 +6103,7 @@ def menu_uninstall_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict)
             if "llama_models" in selected_keys:
                 remove_llama_models_dir()
             if "opencode_config" in selected_keys:
-                remove_opencode_configs_and_cache(sys_info, state)
+                remove_opencode_configs_and_cache(sys_info, state, default_ctx=hw_rec["ctx_size"], default_kv=hw_rec["kv_type"])
             if "amd_ttm" in selected_keys:
                 revert_linux_amd_ttm_config()
 
@@ -4995,9 +6120,10 @@ def menu_uninstall_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict)
                         configure_and_start_llama_server(
                             sys_info,
                             remaining["llamacpp"],
-                            ctx_size=state.get("ctx_size", 131072),
-                            kv_type=state.get("kv_type", "q8_0"),
+                            ctx_size=state.get("ctx_size", hw_rec["ctx_size"]),
+                            kv_type=state.get("kv_type", hw_rec["kv_type"]),
                             gpu_vendor=gpu_vendor,
+                            hw_profile=hw_profile,
                         )
 
                 if has_oc and (has_ol or has_lc):
@@ -5012,9 +6138,10 @@ def menu_uninstall_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict)
                     save_state(state)
                     sync_opencode_v2_config(
                         backend=new_backend,
-                        ctx_limit=state.get("ctx_size", 131072),
+                        ctx_limit=state.get("ctx_size", hw_rec["ctx_size"]),
                         local_only=state.get("local_only", False),
                         default_provider=new_dp,
+                        fallback_model=hw_rec["default_fallback_model"],
                     )
 
                 if not has_oc or (not has_ol and not has_lc):
@@ -5023,20 +6150,98 @@ def menu_uninstall_stack(sys_info: Dict[str, str], gpu_vendor: str, state: Dict)
             print("\n  Selected component removal complete!")
 
         elif ch == "3":
-            menu_remove_specific_models(sys_info, gpu_vendor, state)
+            menu_remove_specific_models(sys_info, gpu_vendor, state, hw_profile=hw_profile)
 
 
 # ==============================================================================
-# Main Loop
+# CLI Argument Parsing & Main Loop
 # ==============================================================================
 
-def main() -> None:
+def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="ai_stack_manager.py",
+        description="User-friendly, hardware-adaptive Local AI Coding Stack Manager (OpenCode + Ollama / llama.cpp).",
+    )
+    parser.add_argument("--version", action="version", version=f"AI Coding Stack Manager {APP_VERSION}")
+    parser.add_argument("--express", action="store_true", help="Jump straight into 1-Click Express Setup (recommended for beginners)")
+    parser.add_argument("--status", action="store_true", help="Print a quick plain-English hardware & AI stack status summary and exit")
+    parser.add_argument("--doctor", action="store_true", help="Run connection diagnostics & automatic repair immediately")
+    parser.add_argument("--start", action="store_true", help="Start configured AI engines and exit")
+    parser.add_argument("--stop", action="store_true", help="Stop running AI engines to free memory and exit")
+    return parser.parse_args(argv)
+
+
+def _print_quick_status(
+    sys_info: Dict[str, str],
+    ram_gb: float,
+    gpu_vendor: str,
+    hw_profile: Dict,
+    hw_rec: Dict,
+    installs: Dict[str, List[Dict]],
+    state: Dict,
+) -> None:
+    tier, tier_desc = get_pc_capability_summary(ram_gb, gpu_vendor, hw_profile)
+    ol_up = ollama_api_up()
+    lc_up = llama_server_up()
+    reaper_up = opencode_reaper_running(sys_info)
+    print(f"\n{ui_bold('AI Coding Stack Manager')} v{APP_VERSION}")
+    print(f"  PC Hardware : {sys_info['os']} ({sys_info['distro']}, {sys_info['arch']}) | {hw_profile['gpu_label']}")
+    print(f"  Memory/Disk : {ram_gb} GiB RAM | {hw_profile['physical_cores']}C/{hw_profile['cpu_threads']}T CPU | {get_free_disk_gb()} GiB free disk")
+    print(f"  PC Rating   : {ui_cyan(tier)} — {tier_desc}")
+    print(f"  Recommended : ctx={hw_rec['ctx_size']:,}, kv={hw_rec['kv_type']}, accel={hw_profile['accel_backend']}")
+    print(f"  OpenCode CLI: {'Installed' if installs['opencode_cli'] else 'Not installed'}")
+    print(f"  OpenCode App: {'Installed' if installs['opencode_desktop'] else 'Not installed'}")
+    print(f"  Ollama      : {'Running' if ol_up else ('Stopped' if installs['ollama'] else 'Not installed')}")
+    print(f"  llama.cpp   : {'Running' if lc_up else ('Stopped' if installs['llamacpp'] else 'Not installed')}")
+    print(f"  Auto-Unload : {'Active' if reaper_up else 'Inactive'}")
+    if hw_profile.get("driver_warning"):
+        print(f"  Driver Note : {hw_profile['driver_warning']}")
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    args = parse_cli_args(argv)
     sys_info = detect_os()
     ram_gb = get_ram_gb()
     gpu_vendor = detect_gpu_vendor(sys_info)
     hw_profile = detect_hardware_profile(sys_info, ram_gb, gpu_vendor)
     hw_rec = recommend_hardware_defaults(ram_gb, gpu_vendor, hw_profile)
     state = load_state(default_ctx=hw_rec["ctx_size"], default_kv=hw_rec["kv_type"])
+
+    if args.status:
+        installs = detect_component_installs(sys_info)
+        _print_quick_status(sys_info, ram_gb, gpu_vendor, hw_profile, hw_rec, installs, state)
+        return
+    if args.start:
+        installs = detect_component_installs(sys_info)
+        backend = state.get("backend", "both")
+        if backend in ("ollama", "both") and installs["ollama"]:
+            ensure_ollama_running(sys_info)
+        if backend in ("llamacpp", "both") and installs["llamacpp"]:
+            configure_and_start_llama_server(
+                sys_info, installs["llamacpp"],
+                ctx_size=state.get("ctx_size", hw_rec["ctx_size"]),
+                kv_type=state.get("kv_type", hw_rec["kv_type"]),
+                gpu_vendor=gpu_vendor, hw_profile=hw_profile,
+            )
+        print("AI engines started.")
+        return
+    if args.stop:
+        stop_llama_server(sys_info)
+        stop_ollama(sys_info)
+        print("AI engines stopped.")
+        return
+    if args.doctor:
+        installs = detect_component_installs(sys_info)
+        diagnose_and_repair_connection(sys_info, gpu_vendor, installs, state, hw_profile=hw_profile)
+        return
+    if args.express:
+        menu_install_stack(sys_info, ram_gb, gpu_vendor, state, hw_profile=hw_profile, express_mode=True)
+        return
+
+    cur_fp = get_hardware_fingerprint(sys_info, ram_gb, hw_profile)
+    prev_fp = state.get("hardware_fingerprint")
+    hw_changed = bool(prev_fp and prev_fp != cur_fp)
+    tier, tier_desc = get_pc_capability_summary(ram_gb, gpu_vendor, hw_profile)
 
     while True:
         installs = detect_component_installs(sys_info)
@@ -5045,7 +6250,12 @@ def main() -> None:
         ttm_pool_pages = get_current_ttm_pool_pages()
         ttm_str = ""
         target_gib_hint = get_amd_ttm_target_gib(ram_gb)
-        if ttm_pages is not None and gpu_vendor == "amd":
+        is_linux_amd_unified = (
+            sys_info["os"] == "linux"
+            and gpu_vendor == "amd"
+            and (hw_profile.get("is_unified", False) or _has_linux_amd_ttm_tweaks())
+        )
+        if ttm_pages is not None and is_linux_amd_unified:
             ttm_str = f" | AMD GTT: {_pages_to_gib(ttm_pages)}"
             target_pages_hint = target_gib_hint * 1024 * 256
             target_pool_hint = min(TTM_POOL_TARGET_PAGES, target_pages_hint)
@@ -5066,8 +6276,8 @@ def main() -> None:
         def fmt_inst(key: str, cmd_name: str) -> str:
             lst = installs[key]
             if not lst:
-                return "Not installed"
-            dup_tag = f" [DUPLICATES: {len(lst)}!]" if len(lst) > 1 else ""
+                return ui_dim("Not installed")
+            dup_tag = ui_yellow(f" [DUPLICATES: {len(lst)}!]") if len(lst) > 1 else ""
             ver = get_tool_version(cmd_name, lst) if key != "opencode_desktop" else f"Installed ({lst[0]['source']})"
             return f"{ver}{dup_tag}"
 
@@ -5075,8 +6285,10 @@ def main() -> None:
         lc_up = llama_server_up()
         reaper_up = opencode_reaper_running(sys_info)
         cur_backend = state.get("backend", "both")
-        ol_warn = " [Fix via #8]" if (not ol_up and cur_backend in ("ollama", "both") and installs["ollama"]) else ""
-        lc_warn = " [Fix via #8]" if (not lc_up and cur_backend in ("llamacpp", "both") and installs["llamacpp"]) else ""
+        ol_needs_fix = (not ol_up and cur_backend in ("ollama", "both") and bool(installs["ollama"]))
+        lc_needs_fix = (not lc_up and cur_backend in ("llamacpp", "both") and bool(installs["llamacpp"]))
+        ol_warn = ui_yellow(" [Stopped — fix via #8]") if ol_needs_fix else ""
+        lc_warn = ui_yellow(" [Stopped — fix via #8]") if lc_needs_fix else ""
         loaded_ol = [m.get("name", "") for m in get_loaded_ollama_models() if m.get("name")] if ol_up else []
         loaded_lc = get_loaded_llamacpp_models() if lc_up else []
         loaded_summary = []
@@ -5084,43 +6296,81 @@ def main() -> None:
             loaded_summary.append(f"Ollama: {', '.join(loaded_ol)}")
         if loaded_lc:
             loaded_summary.append(f"llama.cpp: {', '.join(loaded_lc)}")
-        reaper_str = "Active (on OpenCode exit)" if reaper_up else ("Inactive [Enable via #6]" if (installs["ollama"] or installs["llamacpp"]) else "Inactive")
+        reaper_str = (
+            ui_green("Active") + " (frees memory when OpenCode closes)"
+            if reaper_up
+            else (ui_yellow("Off [Enable via #6]") if (installs["ollama"] or installs["llamacpp"]) else ui_dim("Not configured"))
+        )
         if loaded_summary:
             reaper_str += f" | Loaded: {' / '.join(loaded_summary)}"
 
+        has_any_app = bool(installs["opencode_cli"] or installs["opencode_desktop"])
+        has_any_engine = bool(installs["ollama"] or installs["llamacpp"])
+        if not has_any_app and not has_any_engine:
+            overall_status = ui_cyan("New PC detected — choose Option 1 for 1-Click Express Setup!")
+        elif ol_needs_fix or lc_needs_fix:
+            overall_status = ui_yellow("An AI engine is stopped — choose Option 8 to start & auto-fix.")
+        elif has_any_app and (ol_up or lc_up):
+            overall_status = ui_green("Ready to use! Open OpenCode Desktop or run `opencode` in your terminal.")
+        else:
+            overall_status = ui_yellow("Partially set up — choose Option 1 to finish setup.")
+
+        ol_state = ui_green("Running") if ol_up else (ui_yellow("Stopped") if installs["ollama"] else ui_dim("Off"))
+        lc_state = ui_green("Running") if lc_up else (ui_yellow("Stopped") if installs["llamacpp"] else ui_dim("Off"))
+
         print("\n" + "=" * 80)
-        print("  AI Coding Stack Manager (OpenCode CLI/GUI + Ollama / llama.cpp Shared)")
+        print(f"  {ui_bold('Local AI Coding Stack Manager')} {ui_dim(f'v{APP_VERSION} • OpenCode + Ollama / llama.cpp')}")
         print("=" * 80)
-        print(f"  System   : {sys_info['os']} ({sys_info['distro']}, {sys_info['arch']}) | GPU: {hw_profile['gpu_label']}")
-        print(f"  Hardware : {ram_gb} GiB RAM | {hw_profile['cpu_threads']} CPU threads | {disk_gb} GiB free{ttm_str}")
-        print(f"  Backend  : {cur_backend} (default: {state.get('default_provider', 'ollama')}, ctx: {state.get('ctx_size', hw_rec['ctx_size'])}) | CLI: {fmt_inst('opencode_cli', 'opencode')}")
-        print(f"  GUI      : {fmt_inst('opencode_desktop', 'opencode-desktop')}")
-        print(f"  Ollama   : {fmt_inst('ollama', 'ollama')} ({'UP' if ol_up else 'DOWN'} :{OLLAMA_PORT}{ol_warn})")
-        print(f"  llama.cpp: {fmt_inst('llamacpp', 'llama-server')} ({'UP' if lc_up else 'DOWN'} :{LLAMA_PORT}{lc_warn})")
-        print(f"  Memory   : Auto-Unload {reaper_str}")
+        print(f"  Status   : {overall_status}")
+        print(f"  Your PC  : {sys_info['os']} ({sys_info['distro']}, {sys_info['arch']}) | {hw_profile['gpu_label']}")
+        print(f"  Specs    : {ram_gb} GiB RAM | {hw_profile['physical_cores']}C/{hw_profile['cpu_threads']}T CPU | {disk_gb} GiB free{ttm_str}")
+        print(f"  Rating   : {ui_cyan(tier)} — {tier_desc}")
+        if hw_profile.get("driver_warning"):
+            print(f"  {ui_yellow('[DRIVER]')} : {hw_profile['driver_warning']}")
+        if hw_changed:
+            print(f"  {ui_yellow('[NOTICE]')} : Hardware change detected since last setup — use Option #7 to re-tune defaults.")
         print("-" * 80)
-        print("  1) Install / Setup Stack (Choose Ollama, llama.cpp, or Both + CLI/GUI)")
-        print("  2) Update Stack In-Place (Entire Stack OR Individual Component)")
-        print("  3) Download Latest Frontier Models (Shared Once Across Engines)")
-        print("  4) Audit & Clean Up Duplicate Components / Duplicate Model Weights")
-        print("  5) Re-Link Shared Models & Sync OpenCode Config (opencode.json)")
-        print("  6) Switch Engine / Manage Services / Unload Models & Auto-Unload")
-        if sys_info["os"] == "linux" and gpu_vendor == "amd":
-            print(f"  7) Linux AMD GPU Memory ({target_gib_hint} GiB ttm.pages_limit + 4 GiB Pool Cap / Live Drain)")
-        print("  8) Diagnose & Repair OpenCode Connection (Fix ECONNREFUSED + Live Test)")
-        print("  9) Uninstall / Remove AI Stack (Full Wipe OR Selective Components & Models)")
-        print("  0) Exit")
+        print(f"  OpenCode : CLI: {fmt_inst('opencode_cli', 'opencode')} | Desktop App: {fmt_inst('opencode_desktop', 'opencode-desktop')}")
+        print(f"  Ollama   : {fmt_inst('ollama', 'ollama')} ({ol_state} :{OLLAMA_PORT}{ol_warn})")
+        print(f"  llama.cpp: {fmt_inst('llamacpp', 'llama-server')} ({lc_state} :{LLAMA_PORT}{lc_warn})")
+        print(f"  Settings : Engine={cur_backend} (default: {state.get('default_provider', 'ollama')}) | Memory={state.get('ctx_size', hw_rec['ctx_size']):,} tokens ({state.get('kv_type', hw_rec['kv_type'])})")
+        print(f"  Cleanup  : Auto-Unload {reaper_str}")
+        print("-" * 80)
+        print(f"  {ui_bold('1)')} Quick Setup / Install AI Stack          {ui_dim('(1-Click Express OR Custom setup)')}")
+        print(f"  {ui_bold('2)')} Check for Updates                       {ui_dim('(Update apps, engines & models safely)')}")
+        print(f"  {ui_bold('3)')} Download More AI Models                 {ui_dim('(Free local models matched to your PC)')}")
+        print(f"  {ui_bold('4)')} Clean Up Duplicates & Free Disk Space   {ui_dim('(Remove duplicate installs/temp files)')}")
+        print(f"  {ui_bold('5)')} Refresh & Sync Models with OpenCode     {ui_dim('(Make models show up in OpenCode)')}")
+        print(f"  {ui_bold('6)')} Start / Stop Engines & Free Memory      {ui_dim('(Switch engines, unload RAM/VRAM now)')}")
+        if is_linux_amd_unified:
+            ttm_opt_desc = f"(Up to {target_gib_hint} GiB TTM + 4 GiB pool cap)"
+            print(f"  {ui_bold('7)')} PC Hardware & AMD Unified Memory        {ui_dim(ttm_opt_desc)}")
+        else:
+            accel_opt_desc = f"({hw_profile['accel_backend']} acceleration & defaults)"
+            print(f"  {ui_bold('7)')} PC Hardware Info & Auto-Tuning          {ui_dim(accel_opt_desc)}")
+        print(f"  {ui_bold('8)')} Fix Connection Issues (Auto-Repair)     {ui_dim('(One-click test & fix if OpenCode fails)')}")
+        print(f"  {ui_bold('9)')} Uninstall / Remove AI Stack             {ui_dim('(Remove everything or specific items)')}")
+        print(f"  {ui_bold('h)')} Beginner’s Guide & Plain-English Help   {ui_dim('(New to local AI? Start here!)')}")
+        print(f"  {ui_bold('0)')} Exit")
         print("=" * 80)
 
-        ch = input("Select an option: ").strip()
         try:
-            if ch == "0":
-                print("Goodbye!")
+            ch = input("  Choose an option [1-9, h, 0]: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\n  Goodbye!")
+            break
+
+        try:
+            if ch in ("0", "q", "exit", "quit"):
+                print("  Goodbye!")
                 break
+            elif ch in ("h", "?", "help"):
+                menu_beginners_guide(sys_info, ram_gb, hw_profile)
             elif ch == "1":
                 menu_install_stack(sys_info, ram_gb, gpu_vendor, state, hw_profile=hw_profile)
+                hw_changed = False
             elif ch == "2":
-                menu_update_stack(sys_info, gpu_vendor, state)
+                menu_update_stack(sys_info, gpu_vendor, state, hw_profile=hw_profile)
             elif ch == "3":
                 menu_download_models(sys_info, ram_gb, gpu_vendor, state, hw_profile=hw_profile)
             elif ch == "4":
@@ -5137,12 +6387,14 @@ def main() -> None:
                         ctx_size=state.get("ctx_size", hw_rec["ctx_size"]),
                         kv_type=state.get("kv_type", hw_rec["kv_type"]),
                         gpu_vendor=gpu_vendor,
+                        hw_profile=hw_profile,
                     )
                 chosen_provider, _ = sync_opencode_v2_config(
                     backend=backend,
                     ctx_limit=state.get("ctx_size", hw_rec["ctx_size"]),
                     local_only=state.get("local_only", False),
                     default_provider=state.get("default_provider", "ollama"),
+                    fallback_model=hw_rec["default_fallback_model"],
                 )
                 if chosen_provider != state.get("default_provider"):
                     state["default_provider"] = chosen_provider
@@ -5150,19 +6402,28 @@ def main() -> None:
                 if state.get("auto_unload_on_exit", True) and not opencode_reaper_running(sys_info):
                     install_and_start_opencode_reaper(sys_info)
             elif ch == "6":
-                menu_switch_engine(sys_info, gpu_vendor, installs, state)
-            elif ch == "7" and sys_info["os"] == "linux" and gpu_vendor == "amd":
-                configure_linux_amd_ttm_104gb(ram_gb)
+                menu_switch_engine(sys_info, gpu_vendor, installs, state, hw_profile=hw_profile)
+            elif ch == "7":
+                menu_hardware_tuning(sys_info, ram_gb, gpu_vendor, hw_profile, hw_rec, installs, state)
+                hw_changed = False
             elif ch == "8":
-                diagnose_and_repair_connection(sys_info, gpu_vendor, installs, state)
+                diagnose_and_repair_connection(sys_info, gpu_vendor, installs, state, hw_profile=hw_profile)
             elif ch == "9":
-                menu_uninstall_stack(sys_info, gpu_vendor, state)
+                menu_uninstall_stack(sys_info, gpu_vendor, state, hw_profile=hw_profile)
             else:
-                print("Invalid choice.")
+                print("  Please enter a number from 0–9 (or 'h' for the Beginner's Guide).")
+        except KeyboardInterrupt:
+            print("\n  Action cancelled — returning to main menu.")
         except Exception as exc:
-            print(f"\n[ERROR] {exc}")
-            input("Press Enter to continue...")
+            print(f"\n  {ui_red('[ERROR]')} {format_friendly_error(exc)}")
+            try:
+                input("  Press Enter to return to the main menu...")
+            except (KeyboardInterrupt, EOFError):
+                break
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n  Goodbye!")
