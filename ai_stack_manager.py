@@ -372,9 +372,25 @@ def get_llama_models_dir() -> Path:
     return Path.home() / "llama-models"
 
 
-def get_free_disk_gb() -> float:
-    d = get_llama_models_dir()
-    target = d if d.exists() else Path.home()
+def get_download_staging_dir() -> Path:
+    """
+    Returns a persistent on-disk staging directory for large multi-GB model downloads.
+    Avoids /tmp (which on Arch/CachyOS/Fedora Linux is a RAM-backed tmpfs capped at 50% of RAM!).
+    """
+    if platform.system().lower() == "windows":
+        return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ai-stack-downloads"
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
+    return base / "ai-stack-downloads"
+
+
+def get_free_disk_gb(path: Optional[Path] = None) -> float:
+    d = path if path is not None else get_llama_models_dir()
+    target = d
+    while not target.exists() and target.parent != target:
+        target = target.parent
+    if not target.exists():
+        target = Path.home()
     return round(shutil.disk_usage(target).free / (1024 ** 3), 1)
 
 
@@ -4109,6 +4125,23 @@ def audit_and_cleanup_duplicates(sys_info: Dict[str, str], backend: str) -> None
                     except PermissionError:
                         run_cmd(["sudo", "rm", "-f", str(p)], check=False)
 
+    # Check leftover interrupted HF download staging dirs (both on-disk cache and legacy /tmp)
+    stale_dl_dirs: List[Path] = []
+    for root in (get_download_staging_dir(), Path(tempfile.gettempdir())):
+        if root.exists():
+            for dl_dir in sorted(root.glob("dl-*")):
+                if dl_dir.is_dir() and any(dl_dir.glob("*.gguf")):
+                    stale_dl_dirs.append(dl_dir)
+    if stale_dl_dirs:
+        found_any_dup = True
+        total_dl_sz = sum(_dir_size_bytes(d) for d in stale_dl_dirs) / (1024 ** 3)
+        print(f"\n  Found {len(stale_dl_dirs)} interrupted model download folder(s) ({total_dl_sz:.2f} GiB):")
+        for d in stale_dl_dirs:
+            print(f"    - {d} ({_format_bytes(_dir_size_bytes(d))})")
+        if prompt_yes_no("  Delete these incomplete download folder(s) to reclaim space?", default=True):
+            for d in stale_dl_dirs:
+                _safe_remove_path(d, require_sudo_if_needed=False)
+
     if not found_any_dup:
         print("\n  No duplicate binaries or duplicate model weights found!")
 
@@ -4239,17 +4272,35 @@ def download_and_link_model(
                     sync_shared_models_between_engines("both")
                 return
 
-        target_dir = (Path(tempfile.gettempdir()) / f"dl-{clean_name}") if backend in ("ollama", "both") else (get_llama_models_dir() / clean_name)
+        # Stage large HF downloads on persistent disk (NEVER /tmp, which is RAM-backed tmpfs on many Linux distros)
+        target_dir = (get_download_staging_dir() / f"dl-{clean_name}") if backend in ("ollama", "both") else (get_llama_models_dir() / clean_name)
         target_dir.mkdir(parents=True, exist_ok=True)
-        for mf in matched:
-            url = f"https://huggingface.co/{hf_repo}/resolve/main/{urllib.parse.quote(mf['name'])}"
-            download_file_resume(url, target_dir / Path(mf["name"]).name, mf.get("size", 0))
 
         chosen_mmproj = None
         for pref in ("f16", "bf16", "q8_0", ""):
             chosen_mmproj = next((m for m in mmproj_files if pref in m["name"].lower()), None)
             if chosen_mmproj:
                 break
+
+        planned_files = list(matched) + ([chosen_mmproj] if chosen_mmproj else [])
+        remaining_bytes = 0
+        for pf in planned_files:
+            exp = int(pf.get("size", 0) or 0)
+            dest_p = target_dir / Path(pf["name"]).name
+            have = dest_p.stat().st_size if dest_p.exists() else 0
+            remaining_bytes += max(0, exp - have)
+        if remaining_bytes > 0:
+            free_bytes = shutil.disk_usage(target_dir).free
+            if remaining_bytes + (512 * 1024 * 1024) > free_bytes:
+                raise RuntimeError(
+                    f"Not enough free space on {target_dir} "
+                    f"(need ~{remaining_bytes / (1024 ** 3):.2f} GiB, have {free_bytes / (1024 ** 3):.2f} GiB free)."
+                )
+
+        for mf in matched:
+            url = f"https://huggingface.co/{hf_repo}/resolve/main/{urllib.parse.quote(mf['name'])}"
+            download_file_resume(url, target_dir / Path(mf["name"]).name, mf.get("size", 0))
+
         if chosen_mmproj:
             url = f"https://huggingface.co/{hf_repo}/resolve/main/{urllib.parse.quote(chosen_mmproj['name'])}"
             download_file_resume(url, target_dir / Path(chosen_mmproj["name"]).name, chosen_mmproj.get("size", 0))
@@ -5841,12 +5892,17 @@ def remove_llama_models_dir() -> None:
     else:
         print(f"  {mdir} does not exist.")
 
-    # Also clean any interrupted HF download temp dirs created by this script (`dl-*`)
-    tmp_root = Path(tempfile.gettempdir())
-    for dl_dir in tmp_root.glob("dl-*"):
-        if dl_dir.is_dir() and any(dl_dir.glob("*.gguf")):
-            print(f"  Cleaning interrupted download temp dir: {dl_dir}")
-            _safe_remove_path(dl_dir, require_sudo_if_needed=False)
+    # Also clean any interrupted HF download staging dirs (persistent cache + legacy /tmp)
+    for stage_root in (get_download_staging_dir(), Path(tempfile.gettempdir())):
+        if not stage_root.exists():
+            continue
+        for dl_dir in stage_root.glob("dl-*"):
+            if dl_dir.is_dir() and any(dl_dir.glob("*.gguf")):
+                print(f"  Cleaning interrupted download temp dir: {dl_dir}")
+                _safe_remove_path(dl_dir, require_sudo_if_needed=False)
+    staging = get_download_staging_dir()
+    if staging.exists() and not any(staging.iterdir()):
+        staging.rmdir()
 
 
 def remove_opencode_configs_and_cache(
