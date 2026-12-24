@@ -1252,11 +1252,13 @@ def detect_component_installs(sys_info: Dict[str, str]) -> Dict[str, List[Dict]]
         opencode_extras += [
             Path.home() / ".local" / "bin" / "opencode",
             Path("/usr/local/bin/opencode"),
+            Path.home() / ".npm-global" / "bin" / "opencode",
         ]
     elif os_name == "darwin":
         opencode_extras += [
             Path("/opt/homebrew/bin/opencode"),
             Path("/usr/local/bin/opencode"),
+            Path.home() / ".npm-global" / "bin" / "opencode",
         ]
     elif os_name == "windows" and la:
         opencode_extras.append(la / "OpenCode" / "bin" / "opencode.exe")
@@ -1363,6 +1365,7 @@ def detect_component_installs(sys_info: Dict[str, str]) -> Dict[str, List[Dict]]
             Path("/opt/homebrew/bin/pi"),
             Path("/usr/local/bin/pi"),
             Path.home() / ".local" / "bin" / "pi",
+            Path.home() / ".npm-global" / "bin" / "pi",
         ]
     elif os_name == "windows" and ap:
         pi_extras += [ap / "npm" / "pi.cmd", ap / "npm" / "pi.exe"]
@@ -1383,6 +1386,7 @@ def detect_component_installs(sys_info: Dict[str, str]) -> Dict[str, List[Dict]]
             Path("/opt/homebrew/bin/dsh"),
             Path("/usr/local/bin/dsh"),
             Path.home() / ".local" / "bin" / "dsh",
+            Path.home() / ".npm-global" / "bin" / "dsh",
         ]
     elif os_name == "windows" and ap:
         dsh_extras += [ap / "npm" / "dsh.cmd", ap / "npm" / "dsh.exe"]
@@ -1507,11 +1511,11 @@ def remove_component_installation(comp_name: str, item: Dict, sys_info: Dict[str
 
         if src == "npm":
             if comp_name == "oppi":
-                run_cmd(["npm", "uninstall", "-g", "@mariozechner/pi-coding-agent", "@earendil-works/pi-coding-agent"], check=False)
+                _run_npm_global(sys_info, "uninstall", ["@mariozechner/pi-coding-agent", "@earendil-works/pi-coding-agent"], check=False, installed_path=p)
             elif comp_name == "deepseek_harness":
-                run_cmd(["npm", "uninstall", "-g", "@deepseek-ai/dsh"], check=False)
+                _run_npm_global(sys_info, "uninstall", ["@deepseek-ai/dsh"], check=False, installed_path=p)
             else:
-                run_cmd(["npm", "uninstall", "-g", "@opencode/cli", "opencode-ai"], check=False)
+                _run_npm_global(sys_info, "uninstall", ["@opencode/cli", "opencode-ai"], check=False, installed_path=p)
             return True
 
         if src == "pi-installer":
@@ -3704,7 +3708,7 @@ def install_or_update_opencode_cli(sys_info: Dict[str, str], existing: List[Dict
             run_cmd(["brew", "upgrade", "anomalyco/tap/opencode-v2"], check=False)
             return
         if src == "npm":
-            run_cmd(["npm", "install", "-g", "@opencode/cli@latest"])
+            _run_npm_global(sys_info, "install", ["@opencode/cli@latest"], check=True)
             return
         if src == "curl-opencode":
             cli_bin = str(existing[0]["path"])
@@ -3718,7 +3722,7 @@ def install_or_update_opencode_cli(sys_info: Dict[str, str], existing: List[Dict
             run_cmd(["sudo", "pacman", "-S", "--needed", "opencode"])
         else:
             if run_shell("curl -fsSL https://opencode.ai/v2/install | bash", check=False) != 0 and shutil.which("npm"):
-                run_cmd(["npm", "install", "-g", "@opencode/cli@latest"])
+                _run_npm_global(sys_info, "install", ["@opencode/cli@latest"], check=True)
     elif os_name == "darwin":
         if shutil.which("brew"):
             if run_cmd(["brew", "install", "anomalyco/tap/opencode-v2"], check=False) != 0:
@@ -3727,7 +3731,7 @@ def install_or_update_opencode_cli(sys_info: Dict[str, str], existing: List[Dict
             run_shell("curl -fsSL https://opencode.ai/v2/install | bash")
     elif os_name == "windows":
         if shutil.which("npm"):
-            run_cmd(["npm", "install", "-g", "@opencode/cli@latest"])
+            _run_npm_global(sys_info, "install", ["@opencode/cli@latest"], check=True)
         else:
             rel = fetch_latest_opencode_release()
             arch_tag = "arm64" if sys_info["arch"] == "arm64" else "x64"
@@ -3883,6 +3887,149 @@ def _ensure_node_and_npm(sys_info: Dict[str, str], reason: str = "this coding ha
     return ok
 
 
+def _add_unix_user_path(bin_dir: Path) -> None:
+    """Adds bin_dir to the current process PATH and persists it in common Unix shell rc files."""
+    bin_str = str(bin_dir)
+    cur_path = os.environ.get("PATH", "")
+    parts = cur_path.split(os.pathsep) if cur_path else []
+    if bin_str not in parts:
+        os.environ["PATH"] = f"{bin_str}{os.pathsep}{cur_path}" if cur_path else bin_str
+
+    home = Path.home()
+    try:
+        rel = bin_dir.relative_to(home)
+        shell_expr = f"$HOME/{rel.as_posix()}"
+    except ValueError:
+        shell_expr = bin_str
+
+    export_line = f'export PATH="{shell_expr}:$PATH"'
+    rc_candidates = [home / ".bashrc", home / ".zshrc", home / ".profile"]
+    touched = False
+    for rc_file in rc_candidates:
+        if rc_file.exists():
+            try:
+                content = rc_file.read_text(encoding="utf-8", errors="ignore")
+                if bin_str not in content and shell_expr not in content:
+                    with rc_file.open("a", encoding="utf-8") as fh:
+                        if content and not content.endswith("\n"):
+                            fh.write("\n")
+                        fh.write(f"\n# Added by AI Coding Stack Manager (user-writable npm global bin)\n{export_line}\n")
+                touched = True
+            except Exception:
+                pass
+    if not touched:
+        try:
+            (home / ".profile").write_text(
+                f"# Added by AI Coding Stack Manager (user-writable npm global bin)\n{export_line}\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    fish_cfg = home / ".config" / "fish" / "config.fish"
+    if fish_cfg.parent.exists():
+        try:
+            f_content = fish_cfg.read_text(encoding="utf-8", errors="ignore") if fish_cfg.exists() else ""
+            fish_line = f'fish_add_path "{shell_expr}"'
+            if bin_str not in f_content and shell_expr not in f_content:
+                with fish_cfg.open("a", encoding="utf-8") as fh:
+                    if f_content and not f_content.endswith("\n"):
+                        fh.write("\n")
+                    fh.write(f"\n# Added by AI Coding Stack Manager (user-writable npm global bin)\n{fish_line}\n")
+        except Exception:
+            pass
+
+
+def _is_path_writable_by_user(target: Path) -> bool:
+    """Returns True if target (or its nearest existing parent directory) is writable by the current user."""
+    cur = target
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    return os.access(str(cur), os.W_OK | os.X_OK)
+
+
+def _ensure_writable_npm_prefix(sys_info: Dict[str, str]) -> Optional[Path]:
+    """
+    Prevents `npm error code EACCES` on Linux/macOS when system-installed npm points to root-owned `/usr`
+    or `/usr/local` by switching npm's global prefix to `~/.npm-global` and adding `~/.npm-global/bin` to PATH.
+    Returns the active user prefix Path if switched/managed, or None if the current prefix is already writable.
+    """
+    if sys_info.get("os") == "windows":
+        return None
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return None
+    if not shutil.which("npm"):
+        return None
+
+    raw_prefix = run_capture(["npm", "config", "get", "prefix"]).strip()
+    cur_prefix = Path(raw_prefix).expanduser() if raw_prefix and raw_prefix.lower() != "undefined" else Path("/usr/local")
+
+    # Check if both `<prefix>/lib/node_modules` and `<prefix>/bin` are writable without sudo
+    nm_dir = cur_prefix / "lib" / "node_modules"
+    bin_dir = cur_prefix / "bin"
+    if _is_path_writable_by_user(nm_dir) and _is_path_writable_by_user(bin_dir):
+        if bin_dir.exists() and str(bin_dir) not in os.environ.get("PATH", "").split(os.pathsep):
+            _add_unix_user_path(bin_dir)
+        return None
+
+    user_prefix = Path.home() / ".npm-global"
+    user_bin = user_prefix / "bin"
+    (user_prefix / "lib" / "node_modules").mkdir(parents=True, exist_ok=True)
+    user_bin.mkdir(parents=True, exist_ok=True)
+
+    print(f"  [FIX] System npm prefix ({cur_prefix}) requires root — configuring user-writable prefix at {user_prefix}...")
+    for env_k in ("NPM_CONFIG_PREFIX", "npm_config_prefix"):
+        if env_k in os.environ and not _is_path_writable_by_user(Path(os.environ[env_k]).expanduser() / "lib" / "node_modules"):
+            os.environ[env_k] = str(user_prefix)
+    run_cmd(["npm", "config", "set", "prefix", str(user_prefix)], check=False)
+    _add_unix_user_path(user_bin)
+    print(f"  [OK] Global npm packages will install to {user_prefix} (no sudo needed) and {user_bin} was added to your shell PATH.")
+    print('       (For this already-open terminal, run `export PATH="$HOME/.npm-global/bin:$PATH"` or open a new terminal.)')
+    return user_prefix
+
+
+def _run_npm_global(
+    sys_info: Dict[str, str],
+    action: str,
+    packages: List[str],
+    check: bool = False,
+    installed_path: Optional[Path] = None,
+) -> int:
+    """Runs `npm install -g` or `npm uninstall -g` safely without root-prefix EACCES failures."""
+    os_name = sys_info.get("os", "")
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+
+    if action == "install":
+        managed_prefix = _ensure_writable_npm_prefix(sys_info)
+        rc = run_cmd(["npm", "install", "-g", *packages], check=False)
+        if rc != 0 and os_name != "windows" and not is_root:
+            fallback_prefix = managed_prefix or (Path.home() / ".npm-global")
+            (fallback_prefix / "lib" / "node_modules").mkdir(parents=True, exist_ok=True)
+            (fallback_prefix / "bin").mkdir(parents=True, exist_ok=True)
+            print(f"  [RETRY] Retrying npm global install explicitly into {fallback_prefix}...")
+            rc = run_cmd(["npm", "install", "-g", "--prefix", str(fallback_prefix), *packages], check=False)
+            if rc == 0:
+                _add_unix_user_path(fallback_prefix / "bin")
+        elif rc == 0 and os_name != "windows":
+            raw_prefix = run_capture(["npm", "config", "get", "prefix"]).strip()
+            if raw_prefix and raw_prefix.lower() != "undefined":
+                p_bin = Path(raw_prefix).expanduser() / "bin"
+                if p_bin.exists() and str(p_bin) not in os.environ.get("PATH", "").split(os.pathsep):
+                    _add_unix_user_path(p_bin)
+        if check and rc != 0:
+            raise RuntimeError(f"Command failed ({rc}): npm install -g {' '.join(packages)}")
+        return rc
+
+    # action == "uninstall"
+    if os_name != "windows" and not is_root and installed_path is not None:
+        if not _is_path_writable_by_user(installed_path):
+            return run_cmd(["sudo", "npm", "uninstall", "-g", *packages], check=check)
+        user_prefix = Path.home() / ".npm-global"
+        if str(installed_path).startswith(str(user_prefix)):
+            return run_cmd(["npm", "uninstall", "-g", "--prefix", str(user_prefix), *packages], check=check)
+    return run_cmd(["npm", "uninstall", "-g", *packages], check=check)
+
+
 def _ensure_git(sys_info: Dict[str, str]) -> bool:
     """Ensures git is available (required for installing the Hugging Face Oppi package)."""
     if shutil.which("git"):
@@ -3980,14 +4127,14 @@ def install_or_update_oppi(sys_info: Dict[str, str], existing: List[Dict]) -> No
     installed_ok = False
     if src == "npm" or os_name == "windows":
         if _ensure_node_and_npm(sys_info, reason="Oppi (Pi coding agent)"):
-            rc = run_cmd(["npm", "install", "-g", "@mariozechner/pi-coding-agent@latest"], check=False)
+            rc = _run_npm_global(sys_info, "install", ["@mariozechner/pi-coding-agent@latest"], check=False)
             installed_ok = (rc == 0)
     else:
         if shutil.which("curl") and run_shell("curl -fsSL https://pi.dev/install.sh | sh", check=False) == 0:
             installed_ok = True
         if not installed_ok or not _find_pi_binary(sys_info):
             if _ensure_node_and_npm(sys_info, reason="Oppi (Pi coding agent)"):
-                rc = run_cmd(["npm", "install", "-g", "@mariozechner/pi-coding-agent@latest"], check=False)
+                rc = _run_npm_global(sys_info, "install", ["@mariozechner/pi-coding-agent@latest"], check=False)
                 installed_ok = (rc == 0)
 
     pi_bin = _find_pi_binary(sys_info)
@@ -4049,10 +4196,13 @@ def install_or_update_deepseek_harness(sys_info: Dict[str, str], existing: List[
     if not _ensure_node_and_npm(sys_info, reason="DeepSeek Harness (dsh)"):
         return
 
-    rc = run_cmd(["npm", "install", "-g", "@deepseek-ai/dsh@latest"], check=False)
+    rc = _run_npm_global(sys_info, "install", ["@deepseek-ai/dsh@latest"], check=False)
     _configure_dsh_local_env(sys_info)
     if rc == 0:
+        dsh_bin = shutil.which("dsh") or str(Path.home() / ".npm-global" / "bin" / "dsh")
         print("  DeepSeek Harness (dsh) installed/updated successfully! Run `dsh web` to open the Web UI.")
+        if sys_info.get("os") != "windows" and not shutil.which("dsh") and Path(dsh_bin).exists():
+            print('  Note: Open a new terminal (or run `export PATH="$HOME/.npm-global/bin:$PATH"`) to use `dsh`.')
     else:
         print("  [WARNING] `npm install -g @deepseek-ai/dsh@latest` did not complete cleanly.")
         print("  Tip: You can also run it directly anytime without global install via: npx @deepseek-ai/dsh web")
