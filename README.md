@@ -4,10 +4,10 @@ Set up your own **free, 100% private AI coding assistant** directly on your comp
 
 Works automatically on **Windows, macOS, and Linux** across **NVIDIA, AMD, Apple Silicon (M1–M4), Intel, and CPU-only** PCs.
 
-- **3 Coding Harnesses, 1 Shared Model Store:** Choose **OpenCode** (Desktop GUI + CLI), **Oppi** (Pi + Hugging Face Oppi), and/or **DeepSeek Harness (`dsh`)** — install one, two, or all three together on the exact same local Ollama & `llama.cpp` engines.
+- **3 Coding Harnesses (Both GUI + CLI), 1 Shared Model Store:** Choose **OpenCode** (OpenCode Desktop + CLI), **Oppi** (`pi-gui` Desktop + `pi` CLI + HF Oppi), and/or **DeepSeek Harness** (DeepSeek Desktop GUI / Web UI + `dsh` CLI) — install one, two, or all three together on the exact same local Ollama & `llama.cpp` engines.
 - **1-Click Express Setup:** Automatically detects your PC's graphics card, memory, and operating system, then installs and tunes everything safely for you.
 - **Zero Technical Jargon Required:** Double-click a launcher (`Start-AI-Stack-Manager.bat` on Windows, `Start-AI-Stack-Manager.command` on Mac, or `./start-ai-stack-manager.sh` on Linux) and press **1 -> Enter**.
-- **Automatic Memory Cleanup:** Automatically frees your GPU/RAM seconds after you close OpenCode, Oppi (`pi`), or DeepSeek Harness (`dsh`) so your computer stays fast for games, browsing, and work.
+- **Automatic Memory Cleanup:** Automatically frees your GPU/RAM seconds after you close OpenCode, Oppi (`pi` / `pi-gui`), or DeepSeek Harness (`dsh` / Desktop) so your computer stays fast for games, browsing, and work.
 - **No Wasted Disk Space:** Shares AI model files once between engines and harnesses without duplicating gigabytes of data.
 - **Zero Python Dependencies:** Single-file Python 3.8+ standard-library tool — nothing extra to `pip install`.
 
@@ -36,25 +36,25 @@ cd Install-AI-Stack
 ### Step 3 — Press `1` for Express Setup
 1. Choose **Option `1` (Quick Setup / Install AI Stack)**.
 2. Press **Enter** to pick **Express Setup [Recommended for Beginners]**.
-3. Pick your coding harness(es) — **OpenCode**, **Oppi (Pi + HF Oppi)**, **DeepSeek Harness (`dsh`)**, or **4 (All 3 together)** — and confirm once. The manager automatically installs & wires:
-   - **OpenCode** (visual Desktop App + terminal CLI `opencode`) — `~/.config/opencode/opencode.json`
-   - **Oppi** (Pi coding agent `pi` + Hugging Face `git:github.com/huggingface/oppi`) — `~/.pi/agent/models.json` & `settings.json`
-   - **DeepSeek Harness** (`@deepseek-ai/dsh` CLI & Web UI `dsh web`) — `~/.dsh/cordis.patch.yml` & `~/.dsh/.env`
+3. Pick your coding harness(es) — **OpenCode**, **Oppi**, **DeepSeek Harness**, or **4 (All 3 together)** — and choose **Both Desktop GUI + Terminal CLI** (or GUI-only / CLI-only, globally or per harness). The manager automatically installs & wires:
+   - **OpenCode** (OpenCode Desktop GUI + terminal CLI `opencode`) — `~/.config/opencode/opencode.json`
+   - **Oppi** (`pi-gui` Desktop GUI + Pi CLI `pi` + Hugging Face `git:github.com/huggingface/oppi`) — `~/.pi/agent/models.json` & `settings.json`
+   - **DeepSeek Harness** (DeepSeek Harness Desktop GUI / Web UI launcher + `@deepseek-ai/dsh` CLI) — `~/.dsh/cordis.patch.yml` & `~/.dsh/.env`
    - **Ollama + llama.cpp** (the behind-the-scenes AI engines tuned for your exact GPU/CPU)
    - **Starter AI Models** matched to your PC's memory (with automatic disk-space checking)
-   - **Automatic Memory Cleanup** so RAM/VRAM is freed whenever you close OpenCode, Oppi, or `dsh`
+   - **Automatic Memory Cleanup** so RAM/VRAM is freed whenever you close OpenCode, Oppi, or DeepSeek Harness
 
 ### How to Start Using Your AI After Setup
-- **OpenCode:** Open **OpenCode** from your Start Menu / Applications / App Launcher, or run `opencode` in any project folder (type `/models` to switch models).
-- **Oppi (Pi + HF Oppi):** Open any project folder in a terminal and type `pi` (or `pi -e git:github.com/huggingface/oppi`), and press `Ctrl+L` or type `/model` to switch models.
-- **DeepSeek Harness (`dsh`):** Run `dsh web` to launch the local Web UI (`http://127.0.0.1:3080`), or `ollama launch dsh --model <model>`, or `dsh --profile headless "<task>"`.
+- **OpenCode:** Launch **OpenCode Desktop** from your Start Menu / Applications / App Launcher, or run `opencode` in any project folder (type `/models` to switch models).
+- **Oppi (Pi + HF Oppi):** Launch **Oppi (`pi-gui`)** from your app menu / Applications, or open any project folder in a terminal and type `pi` (`Ctrl+L` or `/model` to switch local models).
+- **DeepSeek Harness (`dsh`):** Launch **DeepSeek Harness** Desktop from your app menu / Applications, or run `dsh web` (`http://127.0.0.1:3080`), `ollama launch dsh --model <model>`, or `dsh --profile headless "<task>"`.
 
 ---
 
 ## Frequently Asked Questions (For Beginners)
 
-- **Can I install OpenCode, Oppi, and DeepSeek Harness together?**
-  Yes! Select `4` (All 3 together) or a comma-separated combination like `1,2,3` during setup — or add another harness anytime via **Option 2**. All harnesses share your local Ollama and `llama.cpp` models with zero duplicate downloads.
+- **Can I install both GUI and CLI for OpenCode, Oppi, and DeepSeek Harness together?**
+  Yes! Select `4` (All 3 together) or a comma-separated combination like `1,2,3` during setup, and choose **Both GUI + CLI**, **Desktop GUI only**, **Terminal CLI only**, or customize GUI vs. CLI separately for each harness. All harnesses share your local Ollama and `llama.cpp` models with zero duplicate downloads.
 - **Is it really free and private?**
   Yes! After the initial download, everything runs 100% locally on your own computer. Your code and prompts never leave your PC, and there are no subscription fees.
 - **What kind of computer do I need?**
@@ -73,14 +73,14 @@ cd Install-AI-Stack
 You can also pass simple flags directly to `ai_stack_manager.py`:
 
 ```bash
-python3 ai_stack_manager.py --express                          # Jump straight into 1-Click Express Setup
-python3 ai_stack_manager.py --express --harnesses all          # Express setup with OpenCode + Oppi + DeepSeek Harness
-python3 ai_stack_manager.py --express --harnesses opencode,oppi # Express setup with specific harnesses
-python3 ai_stack_manager.py --status                           # Show plain-English PC & AI stack status
-python3 ai_stack_manager.py --doctor                           # Run automatic connection check & repair
-python3 ai_stack_manager.py --start                            # Start AI engines
-python3 ai_stack_manager.py --stop                             # Stop AI engines to free memory
-python3 ai_stack_manager.py --help                             # Show all CLI flags
+python3 ai_stack_manager.py --express                                      # Jump straight into 1-Click Express Setup
+python3 ai_stack_manager.py --express --harnesses all --ui both            # Express setup with OpenCode + Oppi + DeepSeek (GUI + CLI)
+python3 ai_stack_manager.py --express --harnesses opencode,oppi --ui gui   # Express setup with Desktop GUIs for OpenCode + Oppi
+python3 ai_stack_manager.py --status                                       # Show plain-English PC & AI stack status
+python3 ai_stack_manager.py --doctor                                       # Run automatic connection check & repair
+python3 ai_stack_manager.py --start                                        # Start AI engines
+python3 ai_stack_manager.py --stop                                         # Stop AI engines to free memory
+python3 ai_stack_manager.py --help                                         # Show all CLI flags
 ```
 
 ---
@@ -103,8 +103,8 @@ When launched, the dashboard shows your PC's rating, detected hardware, free dis
 
 | Option | Action | What It Does |
 | :---: | :--- | :--- |
-| **1** | **Quick Setup / Install AI Stack** | Choose **1-Click Express Setup** or **Custom / Advanced Setup** and pick any combination of **OpenCode**, **Oppi (Pi + HF Oppi)**, and **DeepSeek Harness (`dsh`)** alongside Ollama/`llama.cpp`, context size, KV cache, and starter models. |
-| **2** | **Check for Updates / Add a Harness** | Safely updates the entire stack or installs/updates any single component (OpenCode CLI, Desktop App, Oppi, DeepSeek Harness, Ollama, `llama.cpp`, or models) in-place without duplicates. |
+| **1** | **Quick Setup / Install AI Stack** | Choose **1-Click Express Setup** or **Custom / Advanced Setup**, pick any combination of **OpenCode**, **Oppi**, and **DeepSeek Harness**, and choose **Both GUI + CLI**, **Desktop GUI only**, or **CLI only** (globally or per harness) alongside Ollama/`llama.cpp`, context size, KV cache, and starter models. |
+| **2** | **Check for Updates / Add a Harness** | Safely updates the entire stack or installs/updates any single component (OpenCode CLI/Desktop, Oppi CLI/`pi-gui` Desktop, DeepSeek CLI/Desktop, Ollama, `llama.cpp`, or models) in-place without duplicates. |
 | **3** | **Download More AI Models** | Browse newest/trending Ollama models or Hugging Face GGUFs live, search by keyword, pull curated hardware-matched packs (with disk-space check), or pull exact tags/repos. |
 | **4** | **Clean Up Duplicates & Free Disk Space** | Finds and removes duplicate binary installations, broken/incompatible links, incomplete downloads, and duplicate model weights. |
 | **5** | **Refresh & Sync Models with Harnesses** | Links compatible models between Ollama and `llama-server`, refreshes configs for **OpenCode** (`opencode.json`), **Oppi** (`~/.pi/agent/models.json`), and **DeepSeek Harness** (`~/.dsh/cordis.patch.yml`), and ensures Auto-Unload is active. |
@@ -207,7 +207,7 @@ Instead, `ai_stack_manager.py` solves this cleanly in two layers:
 1. **Shorter Idle Fallback (`OLLAMA_KEEP_ALIVE=5m`):** Models stay warm during active coding sessions while never lingering for 15+ minutes if left idle.
 2. **Lightweight Harness Exit Watcher (`~/.config/opencode/unload-on-exit.py`):**
    - Polls every 2 seconds (reads Linux `/proc` directly with zero subprocesses; `ps` on macOS; `tasklist` on Windows).
-   - Tracks interactive sessions across **OpenCode** (`opencode`, `opencode-cli`, `opencode-desktop`, `OpenCode.app`, `OpenCode.exe`), **Oppi / Pi** (`pi`, `pi-coding-agent`, `huggingface/oppi`), and **DeepSeek Harness** (`dsh`, `@deepseek-ai/dsh`, `deepseek-harness`), while **ignoring** persistent headless daemons like `opencode serve --service` and the watcher itself.
+   - Tracks interactive sessions across **OpenCode** (`opencode`, `opencode-cli`, `opencode-desktop`, `OpenCode.app`, `OpenCode.exe`), **Oppi / Pi** (`pi`, `pi-gui`, `pi-coding-agent`, `huggingface/oppi`), and **DeepSeek Harness** (`dsh`, `deepseek-harness-desktop`, `dsh-desktop`, `@deepseek-ai/dsh`, `deepseek-harness`), while **ignoring** persistent headless daemons like `opencode serve --service` and the watcher itself.
    - When the last interactive harness session exits (plus a 3-second debounce grace period), it immediately sends:
      - **Ollama:** `POST /api/generate` with `keep_alive: 0` (with fallbacks to `/api/chat`, `/api/embed`, and `ollama stop`).
      - **`llama-server`:** `POST /models/unload` for every `"loaded"` model reported by `GET /models` (with automatic clean service restart fallback if an older build still holds `> 512 MiB` RSS).

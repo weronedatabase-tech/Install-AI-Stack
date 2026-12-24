@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
-APP_VERSION = "3.6"
+APP_VERSION = "3.7"
 USER_AGENT = f"AI-Stack-Manager/{APP_VERSION}"
 LLAMA_PORT = 8080
 LLAMA_HOST = "127.0.0.1"
@@ -51,12 +51,20 @@ OLLAMA_HOST = "127.0.0.1"
 OPENCODE_CONFIG_DIR = Path.home() / ".config" / "opencode"
 PI_CONFIG_DIR = Path.home() / ".pi" / "agent"
 OPPI_PACKAGE_SOURCE = "git:github.com/huggingface/oppi"
+OPPI_GUI_REPO = "minghinmatthewlam/pi-gui"
 DSH_CONFIG_DIR = Path(os.environ["DSH_HOME"]).expanduser() if os.environ.get("DSH_HOME") else (Path.home() / ".dsh")
+DSH_GUI_REPO = "dsh-tauri/deepseek-harness-desktop"
 VALID_HARNESSES = ("opencode", "oppi", "deepseek_harness")
+VALID_UI_MODES = ("cli", "gui", "both")
 HARNESS_LABELS = {
-    "opencode": "OpenCode (CLI / Desktop GUI)",
-    "oppi": "Oppi (Pi + Hugging Face Oppi)",
-    "deepseek_harness": "DeepSeek Harness (dsh CLI / Web UI)",
+    "opencode": "OpenCode (Desktop GUI + CLI)",
+    "oppi": "Oppi (pi-gui Desktop + Pi CLI)",
+    "deepseek_harness": "DeepSeek Harness (Desktop GUI + dsh CLI)",
+}
+UI_MODE_LABELS = {
+    "cli": "CLI only",
+    "gui": "Desktop GUI only",
+    "both": "GUI + CLI",
 }
 STATE_FILE = OPENCODE_CONFIG_DIR / ".stack_manager.json"
 LLAMA_LOG_FILE = OPENCODE_CONFIG_DIR / "llama-server.log"
@@ -234,44 +242,88 @@ def normalize_harnesses(raw) -> List[str]:
     return out or ["opencode"]
 
 
+def normalize_ui_mode(raw, default: str = "both") -> str:
+    """Normalizes a UI mode value into one of 'cli', 'gui', or 'both'."""
+    tok = str(raw or "").strip().lower()
+    if tok in ("cli", "terminal", "tui"):
+        return "cli"
+    if tok in ("gui", "desktop", "app", "web"):
+        return "gui"
+    if tok in ("both", "all", "gui+cli", "cli+gui"):
+        return "both"
+    return default
+
+
+def normalize_harness_ui_map(raw, fallback_ui: str = "both") -> Dict[str, str]:
+    """Returns a per-harness UI mode dict mapping each valid harness key to 'cli', 'gui', or 'both'."""
+    fb = normalize_ui_mode(fallback_ui, default="both")
+    out = {h: fb for h in VALID_HARNESSES}
+    if isinstance(raw, dict):
+        for h in VALID_HARNESSES:
+            if h in raw:
+                out[h] = normalize_ui_mode(raw[h], default=fb)
+    return out
+
+
 def print_getting_started_guide(
     sys_info: Dict[str, str],
     ui: str,
     default_provider: str,
     default_model: str = "",
     harnesses: Optional[List[str]] = None,
+    harness_ui: Optional[Dict[str, str]] = None,
 ) -> None:
     """Prints a friendly, jargon-free 'What To Do Next' card after setup completes."""
     os_name = sys_info["os"]
     selected = normalize_harnesses(harnesses or ["opencode"])
+    ui_map = normalize_harness_ui_map(harness_ui, fallback_ui=ui)
     print("\n" + "=" * 80)
     print(f"  {ui_green('All Set! Your Private Local AI Coding Stack Is Ready')}")
     print("=" * 80)
     print("  How to start using your AI coding harness(es) right now:")
     if "opencode" in selected:
-        if ui in ("gui", "both"):
+        oc_ui = ui_map["opencode"]
+        if oc_ui in ("gui", "both"):
             if os_name == "windows":
                 print("    • OpenCode Desktop     : Open your Start Menu and search for 'OpenCode'")
             elif os_name == "darwin":
                 print("    • OpenCode Desktop     : Open Applications -> OpenCode (or press Cmd+Space -> OpenCode)")
             else:
                 print("    • OpenCode Desktop     : Open your app launcher and search for 'OpenCode Desktop'")
-        if ui in ("cli", "both"):
+        if oc_ui in ("cli", "both"):
             print("    • OpenCode Terminal    : Open any project folder and type:  opencode  (use /models to switch)")
     if "oppi" in selected:
-        print("    • Oppi (Pi + HF Oppi)  : Open any project folder and type:  pi")
-        print("                             (or run with explicit plugin: pi -e git:github.com/huggingface/oppi)")
-        print("                             Inside Pi/Oppi, press Ctrl+L or type /model to switch local models.")
+        op_ui = ui_map["oppi"]
+        if op_ui in ("gui", "both"):
+            if os_name == "windows":
+                print("    • Oppi Desktop (GUI)   : Open your Start Menu and search for 'pi-gui'")
+            elif os_name == "darwin":
+                print("    • Oppi Desktop (GUI)   : Open Applications -> pi-gui (or Cmd+Space -> pi-gui)")
+            else:
+                print("    • Oppi Desktop (GUI)   : Open your app launcher and search for 'Oppi (pi-gui)'")
+        if op_ui in ("cli", "both"):
+            print("    • Oppi Terminal (CLI)  : Open any project folder and type:  pi")
+            print("                             (or explicit plugin: pi -e git:github.com/huggingface/oppi)")
+            print("                             Inside Pi/Oppi, press Ctrl+L or type /model to switch local models.")
     if "deepseek_harness" in selected:
-        print("    • DeepSeek Harness     : Launch Web UI via:  dsh web  (opens http://127.0.0.1:3080)")
-        if default_provider == "ollama" and default_model:
-            print(f"                             Or launch via Ollama:  ollama launch dsh --model {default_model}")
-        print("                             Headless CLI task:     dsh --profile headless \"<your task>\"")
+        ds_ui = ui_map["deepseek_harness"]
+        if ds_ui in ("gui", "both"):
+            if os_name == "windows":
+                print("    • DeepSeek Desktop GUI : Open your Start Menu for 'DeepSeek Harness' (or run: dsh web)")
+            elif os_name == "darwin":
+                print("    • DeepSeek Desktop GUI : Open Applications -> DeepSeek Harness (or run: dsh web)")
+            else:
+                print("    • DeepSeek Desktop GUI : Open your app launcher for 'DeepSeek Harness' (or run: dsh web)")
+        if ds_ui in ("cli", "both"):
+            print("    • DeepSeek CLI / Web   : Launch local Web UI via:  dsh web  (opens http://127.0.0.1:3080)")
+            if default_provider == "ollama" and default_model:
+                print(f"                             Or launch via Ollama:  ollama launch dsh --model {default_model}")
+            print("                             Headless CLI task:     dsh --profile headless \"<your task>\"")
     if default_model:
         print(f"    • Active AI Model      : {default_model} (via {default_provider})")
     print("\n  Good to know:")
     print("    • 100% Private & Free  : Your code and chats stay on your PC — no monthly fees.")
-    print("    • Automatic Cleanup    : Memory is freed automatically seconds after closing OpenCode, Oppi, or dsh.")
+    print("    • Automatic Cleanup    : Memory is freed automatically seconds after closing OpenCode, Oppi, or DeepSeek Harness.")
     print("    • Need help later?     : Re-run this manager and press '8' (Auto-Fix) or 'h' (Beginner's Guide).")
     if os_name == "windows":
         print("    • Windows Tip          : Open a NEW terminal window if 'opencode', 'pi', or 'dsh' isn't recognized yet.")
@@ -286,13 +338,10 @@ def menu_beginners_guide(sys_info: Dict[str, str], ram_gb: float, hw_profile: Di
     print("=" * 80)
     print(f"  Your PC Rating : {ui_cyan(tier)} — {desc}")
     print("\n  What are the pieces of this AI setup?")
-    print("    1. Coding Harnesses (The AI Apps You Use — install 1, 2, or all 3!)")
-    print("       • OpenCode         : Private AI coding assistant with both a visual Desktop App")
-    print("                            and a fast terminal TUI (`opencode`).")
-    print("       • Oppi (Pi + HF)   : Hugging Face's optimized agent harness plugin built on the")
-    print("                            Pi coding CLI (`pi`), tuned for multi-file edits & shell workflows.")
-    print("       • DeepSeek Harness : DeepSeek's modular Cordis-based agent harness (`dsh`) with")
-    print("                            a local Web UI (`dsh web`), plugins, MCP tools & headless mode.")
+    print("    1. Coding Harnesses (All 3 support BOTH Desktop GUI and Terminal CLI!)")
+    print("       • OpenCode         : Visual Desktop App (OpenCode Desktop) + Terminal TUI (`opencode`).")
+    print("       • Oppi (Pi + HF)   : Visual Desktop App (`pi-gui`) + Hugging Face Oppi Terminal CLI (`pi`).")
+    print("       • DeepSeek Harness : Visual Desktop App (DeepSeek Harness Desktop) + Web UI (`dsh web`) + CLI (`dsh`).")
     print("    2. Ollama & llama.cpp (The Behind-the-Scenes AI Engines)")
     print("       These run AI models directly on your graphics card (GPU) or processor (CPU).")
     print("       All selected harnesses share the same local engines and model files with zero duplicates.")
@@ -303,8 +352,8 @@ def menu_beginners_guide(sys_info: Dict[str, str], ram_gb: float, hw_profile: Di
     print("       How much code and chat history the AI can read at once. This tool picks a")
     print("       safe size automatically so your PC won't freeze or run out of memory.")
     print("    5. Auto-Unload (Automatic Memory Cleanup)")
-    print("       AI models use GPU/RAM while you're coding. When you close OpenCode, Oppi (pi),")
-    print("       or DeepSeek Harness (dsh), our helper automatically clears that memory.")
+    print("       AI models use GPU/RAM while you're coding. When you close OpenCode, Oppi (pi / pi-gui),")
+    print("       or DeepSeek Harness (dsh / Desktop), our helper automatically clears that memory.")
     print("\n  Quick Tips:")
     print("    • First time here?     -> Pick Option 1 -> Express Setup (choose your harness & press Enter!).")
     print("    • Want more AI models? -> Pick Option 3 to browse & download free models.")
@@ -324,6 +373,7 @@ def load_state(default_ctx: int = 32768, default_kv: str = "q8_0") -> Dict:
         "default_provider": "ollama",
         "harnesses": ["opencode"],
         "ui": "both",
+        "harness_ui": {h: "both" for h in VALID_HARNESSES},
         "ctx_size": default_ctx,
         "kv_type": default_kv,
         "local_only": False,
@@ -338,6 +388,8 @@ def load_state(default_ctx: int = 32768, default_kv: str = "q8_0") -> Dict:
         except Exception:
             pass
     defaults["harnesses"] = normalize_harnesses(defaults.get("harnesses", ["opencode"]))
+    defaults["ui"] = normalize_ui_mode(defaults.get("ui", "both"), default="both")
+    defaults["harness_ui"] = normalize_harness_ui_map(defaults.get("harness_ui"), fallback_ui=defaults["ui"])
     return defaults
 
 
@@ -1394,11 +1446,108 @@ def detect_component_installs(sys_info: Dict[str, str]) -> Dict[str, List[Dict]]
     dsh_paths = find_all_executables(dsh_names, dsh_extras)
     dsh_list = [{"path": p, "source": classify_install_source(p, "dsh", sys_info)} for p in dsh_paths]
 
+    # 7. Oppi Desktop GUI (pi-gui)
+    oppi_gui_list: List[Dict] = []
+    seen_oppi_gui = set()
+
+    def _add_oppi_gui(p: Path, src: str) -> None:
+        key = str(p.resolve()) if p.exists() else str(p)
+        if key not in seen_oppi_gui:
+            seen_oppi_gui.add(key)
+            oppi_gui_list.append({"path": p, "source": src})
+
+    if os_name == "linux":
+        for p in (Path("/usr/bin/pi-gui"), Path("/usr/local/bin/pi-gui")):
+            if p.exists():
+                _add_oppi_gui(p, classify_install_source(p, "pi-gui", sys_info))
+        for p, src in [
+            (Path.home() / ".local" / "bin" / "pi-gui.AppImage", "appimage"),
+            (Path("/opt/pi-gui/pi-gui"), "opt-pkg"),
+        ]:
+            if p.exists():
+                _add_oppi_gui(p, src)
+    elif os_name == "darwin":
+        for p in (
+            Path("/Applications/pi-gui.app"),
+            Path("/Applications/Pi GUI.app"),
+            Path.home() / "Applications" / "pi-gui.app",
+        ):
+            if p.exists():
+                _add_oppi_gui(p, "brew-cask-or-dmg")
+    elif os_name == "windows":
+        pi_gui_win: List[Path] = []
+        if la:
+            pi_gui_win += [
+                la / "Programs" / "pi-gui" / "pi-gui.exe",
+                la / "pi-gui" / "pi-gui.exe",
+            ]
+        if pf:
+            pi_gui_win.append(pf / "pi-gui" / "pi-gui.exe")
+        for p in pi_gui_win:
+            if p.exists():
+                _add_oppi_gui(p, "windows-gui")
+
+    # 8. DeepSeek Harness Desktop GUI (dsh-tauri / Web UI desktop launcher)
+    dsh_gui_list: List[Dict] = []
+    seen_dsh_gui = set()
+
+    def _add_dsh_gui(p: Path, src: str) -> None:
+        key = str(p.resolve()) if p.exists() else str(p)
+        if key not in seen_dsh_gui:
+            seen_dsh_gui.add(key)
+            dsh_gui_list.append({"path": p, "source": src})
+
+    if os_name == "linux":
+        for p in (
+            Path("/usr/bin/deepseek-harness-desktop"),
+            Path("/usr/bin/dsh-desktop"),
+            Path("/usr/local/bin/deepseek-harness-desktop"),
+        ):
+            if p.exists():
+                _add_dsh_gui(p, classify_install_source(p, "deepseek-harness-desktop", sys_info))
+        for p, src in [
+            (Path.home() / ".local" / "bin" / "deepseek-harness-desktop.AppImage", "appimage"),
+            (Path.home() / ".local" / "bin" / "dsh-web-gui", "web-launcher"),
+            (Path("/opt/deepseek-harness-desktop/deepseek-harness-desktop"), "opt-pkg"),
+        ]:
+            if p.exists():
+                _add_dsh_gui(p, src)
+    elif os_name == "darwin":
+        for p in (
+            Path("/Applications/DeepSeek Harness.app"),
+            Path("/Applications/DeepSeek Harness Desktop.app"),
+            Path("/Applications/DSH Desktop.app"),
+            Path.home() / "Applications" / "DeepSeek Harness.app",
+            Path.home() / "Applications" / "DeepSeek Harness Web.command",
+        ):
+            if p.exists():
+                _add_dsh_gui(p, "web-launcher" if p.suffix == ".command" else "brew-cask-or-dmg")
+    elif os_name == "windows":
+        dsh_gui_win: List[Path] = []
+        if la:
+            dsh_gui_win += [
+                la / "DeepSeek Harness" / "deepseek-harness-desktop.exe",
+                la / "DeepSeek Harness" / "DeepSeek Harness.exe",
+                la / "Programs" / "DeepSeek Harness" / "DeepSeek Harness.exe",
+                la / "Programs" / "dsh-desktop" / "dsh-desktop.exe",
+                la / "DeepSeek Harness" / "DeepSeek-Harness-Web.bat",
+            ]
+        if pf:
+            dsh_gui_win += [
+                pf / "DeepSeek Harness" / "DeepSeek Harness.exe",
+                pf / "DeepSeek Harness" / "deepseek-harness-desktop.exe",
+            ]
+        for p in dsh_gui_win:
+            if p.exists():
+                _add_dsh_gui(p, "web-launcher" if p.suffix == ".bat" else "windows-gui")
+
     return {
         "opencode_cli": cli_list,
         "opencode_desktop": gui_list,
         "oppi": oppi_list,
+        "oppi_desktop": oppi_gui_list,
         "deepseek_harness": dsh_list,
+        "deepseek_desktop": dsh_gui_list,
         "ollama": ollama_list,
         "llamacpp": llama_list,
     }
@@ -1540,8 +1689,11 @@ def remove_component_installation(comp_name: str, item: Dict, sys_info: Dict[str
             return True
 
         if src == "brew-cask-or-dmg":
-            if shutil.which("brew") and comp_name == "opencode_desktop":
-                run_cmd(["brew", "uninstall", "--cask", "opencode-desktop"], check=False)
+            if shutil.which("brew"):
+                if comp_name == "opencode_desktop":
+                    run_cmd(["brew", "uninstall", "--cask", "opencode-desktop"], check=False)
+                elif comp_name == "oppi_desktop":
+                    run_cmd(["brew", "uninstall", "--cask", "pi-gui"], check=False)
             if p.exists():
                 _safe_remove_path(p)
             return True
@@ -1575,11 +1727,18 @@ def remove_component_installation(comp_name: str, item: Dict, sys_info: Dict[str
                 _safe_remove_path(p)
             return True
 
-        if src == "appimage":
+        if src in ("appimage", "web-launcher"):
             _safe_remove_path(p)
-            desktop_entry = Path.home() / ".local" / "share" / "applications" / "opencode-desktop.desktop"
-            if desktop_entry.exists():
-                _safe_remove_path(desktop_entry)
+            desktop_map = {
+                "opencode_desktop": "opencode-desktop.desktop",
+                "oppi_desktop": "pi-gui.desktop",
+                "deepseek_desktop": "deepseek-harness-desktop.desktop",
+            }
+            d_name = desktop_map.get(comp_name)
+            if d_name:
+                desktop_entry = Path.home() / ".local" / "share" / "applications" / d_name
+                if desktop_entry.exists():
+                    _safe_remove_path(desktop_entry)
             return True
 
         if src == "opt-pkg" and os_name == "linux":
@@ -3244,16 +3403,24 @@ def _is_interactive_opencode_argv(argv: List[str], comm: str = "") -> bool:
     if exe_base in direct_names or comm_low in direct_names:
         return not _is_headless_daemon(args_rest)
 
-    # Interactive Oppi (Pi coding agent) & DeepSeek Harness (dsh) sessions
-    if exe_base in ("pi", "pi.exe", "pi.cmd") or comm_low in ("pi", "pi.exe"):
+    # Interactive Oppi (Pi CLI & pi-gui Desktop) & DeepSeek Harness (dsh CLI & Desktop GUI) sessions
+    if exe_base in ("pi", "pi.exe", "pi.cmd", "pi-gui", "pi-gui.exe", "pi-gui.appimage") or comm_low in ("pi", "pi.exe", "pi-gui", "pi-gui.exe"):
         return True
-    if exe_base in ("dsh", "dsh.exe", "dsh.cmd") or comm_low in ("dsh", "dsh.exe"):
+    if exe_base in (
+        "dsh", "dsh.exe", "dsh.cmd",
+        "dsh-desktop", "dsh-desktop.exe",
+        "deepseek-harness-desktop", "deepseek-harness-desktop.exe", "deepseek-harness-desktop.appimage",
+        "deepseek harness", "deepseek harness.exe",
+    ) or comm_low in ("dsh", "dsh.exe", "dsh-desktop", "deepseek-harness-desktop"):
         return True
 
     if exe_base.startswith("opencode-desktop") or exe_base.startswith("opencode_"):
         return not _is_headless_daemon(args_rest)
+    if exe_base.startswith("pi-gui") or exe_base.startswith("deepseek-harness-desktop") or exe_base.startswith("dsh-desktop"):
+        return True
 
-    if "/opencode.app/" in exe_raw.replace("\\\\", "/").lower():
+    exe_norm_low = exe_raw.replace("\\\\", "/").lower()
+    if "/opencode.app/" in exe_norm_low or "/pi-gui.app/" in exe_norm_low or "/deepseek harness" in exe_norm_low:
         return True
 
     # Node / Bun / Electron / Deno wrappers launching OpenCode, Oppi (Pi), or DeepSeek Harness (dsh)
@@ -4208,6 +4375,299 @@ def install_or_update_deepseek_harness(sys_info: Dict[str, str], existing: List[
         print("  Tip: You can also run it directly anytime without global install via: npx @deepseek-ai/dsh web")
 
 
+def _fetch_latest_github_release(repo: str) -> Dict:
+    """Fetches the latest GitHub release metadata (falling back to recent releases if latest has no assets)."""
+    try:
+        rel = http_get_json(f"https://api.github.com/repos/{repo}/releases/latest")
+        if isinstance(rel, dict) and rel.get("assets"):
+            return rel
+    except Exception:
+        pass
+    rels = http_get_json(f"https://api.github.com/repos/{repo}/releases?per_page=8")
+    if isinstance(rels, list):
+        for rel in rels:
+            if isinstance(rel, dict) and rel.get("assets"):
+                return rel
+    raise RuntimeError(f"No release assets found for github.com/{repo}")
+
+
+def _pick_desktop_release_asset(
+    assets: List[Dict],
+    os_name: str,
+    arch: str,
+    exts: List[str],
+    prefer_keywords: Optional[List[str]] = None,
+) -> Optional[Dict]:
+    """Selects the best matching desktop release binary for (os_name, arch, exts)."""
+    if os_name == "darwin":
+        arch_pats = ["arm64", "aarch64", "apple"] if arch == "arm64" else ["x64", "x86_64", "amd64", "intel"]
+    elif os_name == "windows":
+        arch_pats = ["arm64", "aarch64"] if arch == "arm64" else ["x64", "x86_64", "amd64", "win"]
+    else:
+        arch_pats = ["arm64", "aarch64"] if arch == "arm64" else ["x86_64", "amd64", "x64", "linux"]
+
+    valid = [
+        a for a in assets
+        if isinstance(a, dict)
+        and a.get("name")
+        and a.get("browser_download_url")
+        and not a["name"].lower().endswith((".sha256", ".sig", ".blockmap", ".yml", ".yaml", ".json", ".txt"))
+    ]
+    prefs = [k.lower() for k in (prefer_keywords or [])]
+
+    for ext in exts:
+        ext_l = ext.lower()
+        ext_matches = [a for a in valid if a["name"].lower().endswith(ext_l)]
+        if not ext_matches:
+            continue
+        # 1) Match arch + prefer_keywords
+        for p in arch_pats:
+            for kw in prefs:
+                hit = next((a for a in ext_matches if p in a["name"].lower() and kw in a["name"].lower()), None)
+                if hit:
+                    return hit
+        # 2) Match arch
+        for p in arch_pats:
+            hit = next((a for a in ext_matches if p in a["name"].lower()), None)
+            if hit:
+                return hit
+        # 3) Match prefer_keywords (avoiding opposite arch)
+        opposite = ["x64", "x86_64", "amd64", "intel"] if arch == "arm64" else ["arm64", "aarch64"]
+        safe = [a for a in ext_matches if not any(op in a["name"].lower() for op in opposite)]
+        for kw in prefs:
+            hit = next((a for a in safe if kw in a["name"].lower()), None)
+            if hit:
+                return hit
+        if safe:
+            return safe[0]
+        return ext_matches[0]
+    return None
+
+
+def install_or_update_oppi_desktop(sys_info: Dict[str, str], existing: List[Dict]) -> None:
+    """Installs or updates Oppi Desktop GUI (pi-gui) and ensures the Pi/Oppi runtime + extension are registered."""
+    is_update = len(existing) > 0
+    print(f"\n==> {'Updating existing' if is_update else 'Installing'} Oppi Desktop GUI (pi-gui)...")
+
+    if len(existing) > 1:
+        cleanup_duplicate_component("oppi_desktop", existing, sys_info)
+        existing = detect_component_installs(sys_info)["oppi_desktop"]
+
+    # pi-gui wraps the Pi coding agent runtime & ~/.pi/agent settings; ensure Oppi extension is registered
+    if not _find_pi_binary(sys_info):
+        print("  Note: pi-gui uses the Pi + Hugging Face Oppi engine underneath — installing Pi runtime first...")
+        install_or_update_oppi(sys_info, detect_component_installs(sys_info)["oppi"])
+    else:
+        _ensure_oppi_in_pi_settings()
+
+    os_name = sys_info["os"]
+    family = sys_info["family"]
+    arch = sys_info["arch"]
+    src = existing[0]["source"] if existing else ""
+
+    if os_name == "darwin" and shutil.which("brew"):
+        if not is_update:
+            run_cmd(["brew", "tap", "minghinmatthewlam/tap"], check=False)
+        verb = "upgrade" if is_update else "install"
+        if run_cmd(["brew", verb, "--cask", "minghinmatthewlam/tap/pi-gui"], check=False) == 0:
+            print("  Oppi Desktop GUI (pi-gui) installed/updated via Homebrew!")
+            return
+
+    try:
+        rel = _fetch_latest_github_release(OPPI_GUI_REPO)
+        assets = rel.get("assets", [])
+    except Exception as e:
+        print(f"  Could not query pi-gui GitHub releases ({e}). Download manually from https://github.com/{OPPI_GUI_REPO}/releases")
+        return
+
+    tmp_dir = Path(tempfile.gettempdir())
+    if os_name == "darwin":
+        asset = _pick_desktop_release_asset(assets, os_name, arch, [".dmg", ".zip"])
+        if asset:
+            pkg = download_file_resume(asset["browser_download_url"], tmp_dir / asset["name"], asset.get("size", 0))
+            run_cmd(["open", str(pkg)], check=False)
+            print("  Opened pi-gui installer — drag pi-gui into Applications to finish.")
+        else:
+            print(f"  No macOS pi-gui binary matched ({arch}). Visit https://github.com/{OPPI_GUI_REPO}/releases")
+    elif os_name == "windows":
+        asset = _pick_desktop_release_asset(assets, os_name, arch, [".exe", ".msi"], prefer_keywords=["setup", "portable"])
+        if asset:
+            exe = download_file_resume(asset["browser_download_url"], tmp_dir / asset["name"], asset.get("size", 0))
+            if "portable" in asset["name"].lower():
+                target_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "pi-gui"
+                target_dir.mkdir(parents=True, exist_ok=True)
+                dest = target_dir / "pi-gui.exe"
+                shutil.copy2(exe, dest)
+                print(f"  Installed Oppi Desktop GUI (portable) to: {dest}")
+            else:
+                run_cmd([str(exe)], check=False)
+                print("  Launched pi-gui installer.")
+        else:
+            print(f"  No Windows pi-gui binary matched ({arch}). Visit https://github.com/{OPPI_GUI_REPO}/releases")
+    elif os_name == "linux":
+        use_deb = (family == "debian" and src != "appimage")
+        deb_asset = _pick_desktop_release_asset(assets, os_name, arch, [".deb"]) if use_deb else None
+        app_asset = _pick_desktop_release_asset(assets, os_name, arch, [".AppImage", ".appimage"])
+        rpm_asset = _pick_desktop_release_asset(assets, os_name, arch, [".rpm"]) if family in ("redhat", "suse") else None
+
+        if deb_asset:
+            deb = download_file_resume(deb_asset["browser_download_url"], tmp_dir / deb_asset["name"], deb_asset.get("size", 0))
+            if run_cmd(["sudo", "apt-get", "install", "-y", str(deb)], check=False) != 0:
+                run_cmd(["sudo", "dpkg", "-i", str(deb)], check=False)
+            print("  Oppi Desktop GUI (pi-gui) installed/updated!")
+        elif app_asset:
+            app_dir = Path.home() / ".local" / "bin"
+            app_dir.mkdir(parents=True, exist_ok=True)
+            app_path = app_dir / "pi-gui.AppImage"
+            download_file_resume(app_asset["browser_download_url"], app_path, app_asset.get("size", 0))
+            app_path.chmod(0o755)
+            d_dir = Path.home() / ".local" / "share" / "applications"
+            d_dir.mkdir(parents=True, exist_ok=True)
+            (d_dir / "pi-gui.desktop").write_text(
+                f"[Desktop Entry]\nName=Oppi (pi-gui)\nComment=Desktop GUI for Oppi / Pi Coding Agent\n"
+                f"Exec={app_path} --no-sandbox\nType=Application\nCategories=Development;IDE;\nTerminal=false\n",
+                encoding="utf-8",
+            )
+            print(f"  Oppi Desktop GUI (pi-gui) installed to {app_path} and added to your app launcher!")
+        elif rpm_asset:
+            rpm = download_file_resume(rpm_asset["browser_download_url"], tmp_dir / rpm_asset["name"], rpm_asset.get("size", 0))
+            pm = "dnf" if shutil.which("dnf") else "zypper"
+            run_cmd(["sudo", pm, "install", "-y", str(rpm)], check=False)
+            print("  Oppi Desktop GUI (pi-gui) installed/updated!")
+        else:
+            print(f"  No Linux pi-gui binary matched ({arch}). Visit https://github.com/{OPPI_GUI_REPO}/releases")
+
+
+def _install_dsh_web_desktop_launcher(sys_info: Dict[str, str]) -> None:
+    """Creates an OS-native desktop launcher that opens DeepSeek Harness Web UI (`dsh web`) as a fallback GUI."""
+    os_name = sys_info["os"]
+    dsh_bin = shutil.which("dsh") or str(Path.home() / ".npm-global" / "bin" / "dsh")
+    if os_name == "linux":
+        app_dir = Path.home() / ".local" / "bin"
+        app_dir.mkdir(parents=True, exist_ok=True)
+        launcher = app_dir / "dsh-web-gui"
+        launcher.write_text(
+            "#!/usr/bin/env bash\n"
+            'export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:$PATH"\n'
+            f'if command -v dsh >/dev/null 2>&1; then exec dsh web; elif [ -x "{dsh_bin}" ]; then exec "{dsh_bin}" web; else exec npx -y @deepseek-ai/dsh web; fi\n',
+            encoding="utf-8",
+        )
+        launcher.chmod(0o755)
+        d_dir = Path.home() / ".local" / "share" / "applications"
+        d_dir.mkdir(parents=True, exist_ok=True)
+        (d_dir / "deepseek-harness-desktop.desktop").write_text(
+            f"[Desktop Entry]\nName=DeepSeek Harness\nComment=DeepSeek Harness Local Web GUI\n"
+            f"Exec={launcher}\nType=Application\nCategories=Development;IDE;\nTerminal=true\n",
+            encoding="utf-8",
+        )
+        print(f"  Created DeepSeek Harness GUI launcher: {launcher} (also added to your app menu).")
+    elif os_name == "darwin":
+        app_dir = Path.home() / "Applications"
+        app_dir.mkdir(parents=True, exist_ok=True)
+        launcher = app_dir / "DeepSeek Harness Web.command"
+        launcher.write_text(
+            "#!/bin/bash\n"
+            'export PATH="$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"\n'
+            'if command -v dsh >/dev/null 2>&1; then dsh web; else npx -y @deepseek-ai/dsh web; fi\n',
+            encoding="utf-8",
+        )
+        launcher.chmod(0o755)
+        print(f"  Created DeepSeek Harness GUI launcher: {launcher}")
+    elif os_name == "windows":
+        target_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "DeepSeek Harness"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        launcher = target_dir / "DeepSeek-Harness-Web.bat"
+        launcher.write_text(
+            "@echo off\r\n"
+            "where dsh >nul 2>&1 && (dsh web) || (npx -y @deepseek-ai/dsh web)\r\n",
+            encoding="utf-8",
+        )
+        print(f"  Created DeepSeek Harness GUI launcher: {launcher}")
+
+
+def install_or_update_deepseek_desktop(sys_info: Dict[str, str], existing: List[Dict]) -> None:
+    """Installs or updates DeepSeek Harness Desktop GUI (with automatic Web UI desktop launcher fallback)."""
+    is_update = len(existing) > 0
+    print(f"\n==> {'Updating existing' if is_update else 'Installing'} DeepSeek Harness Desktop (GUI)...")
+
+    if len(existing) > 1:
+        cleanup_duplicate_component("deepseek_desktop", existing, sys_info)
+        existing = detect_component_installs(sys_info)["deepseek_desktop"]
+
+    _configure_dsh_local_env(sys_info)
+    os_name = sys_info["os"]
+    family = sys_info["family"]
+    arch = sys_info["arch"]
+    src = existing[0]["source"] if existing else ""
+
+    try:
+        rel = _fetch_latest_github_release(DSH_GUI_REPO)
+        assets = rel.get("assets", [])
+    except Exception as e:
+        print(f"  Could not query DeepSeek Harness Desktop releases ({e}).")
+        print("  Setting up a native desktop launcher for DeepSeek Harness Web UI (`dsh web`) instead...")
+        _install_dsh_web_desktop_launcher(sys_info)
+        return
+
+    tmp_dir = Path(tempfile.gettempdir())
+    installed_native = False
+    if os_name == "darwin":
+        asset = _pick_desktop_release_asset(assets, os_name, arch, [".dmg", ".zip"])
+        if asset:
+            pkg = download_file_resume(asset["browser_download_url"], tmp_dir / asset["name"], asset.get("size", 0))
+            run_cmd(["open", str(pkg)], check=False)
+            print("  Opened DeepSeek Harness Desktop installer — drag the app into Applications to finish.")
+            installed_native = True
+    elif os_name == "windows":
+        asset = _pick_desktop_release_asset(assets, os_name, arch, [".exe", ".msi"], prefer_keywords=["setup", "nsis", "x64"])
+        if asset:
+            exe = download_file_resume(asset["browser_download_url"], tmp_dir / asset["name"], asset.get("size", 0))
+            if asset["name"].lower().endswith(".msi"):
+                run_cmd(["msiexec", "/i", str(exe)], check=False)
+            else:
+                run_cmd([str(exe)], check=False)
+            print("  Launched DeepSeek Harness Desktop installer.")
+            installed_native = True
+    elif os_name == "linux":
+        use_deb = (family == "debian" and src != "appimage")
+        deb_asset = _pick_desktop_release_asset(assets, os_name, arch, [".deb"]) if use_deb else None
+        app_asset = _pick_desktop_release_asset(assets, os_name, arch, [".AppImage", ".appimage"])
+        rpm_asset = _pick_desktop_release_asset(assets, os_name, arch, [".rpm"]) if family in ("redhat", "suse") else None
+
+        if deb_asset:
+            deb = download_file_resume(deb_asset["browser_download_url"], tmp_dir / deb_asset["name"], deb_asset.get("size", 0))
+            if run_cmd(["sudo", "apt-get", "install", "-y", str(deb)], check=False) != 0:
+                run_cmd(["sudo", "dpkg", "-i", str(deb)], check=False)
+            print("  DeepSeek Harness Desktop (GUI) installed/updated!")
+            installed_native = True
+        elif app_asset:
+            app_dir = Path.home() / ".local" / "bin"
+            app_dir.mkdir(parents=True, exist_ok=True)
+            app_path = app_dir / "deepseek-harness-desktop.AppImage"
+            download_file_resume(app_asset["browser_download_url"], app_path, app_asset.get("size", 0))
+            app_path.chmod(0o755)
+            d_dir = Path.home() / ".local" / "share" / "applications"
+            d_dir.mkdir(parents=True, exist_ok=True)
+            (d_dir / "deepseek-harness-desktop.desktop").write_text(
+                f"[Desktop Entry]\nName=DeepSeek Harness\nComment=DeepSeek Harness Desktop GUI\n"
+                f"Exec={app_path} --no-sandbox\nType=Application\nCategories=Development;IDE;\nTerminal=false\n",
+                encoding="utf-8",
+            )
+            print(f"  DeepSeek Harness Desktop (GUI) installed to {app_path} and added to your app launcher!")
+            installed_native = True
+        elif rpm_asset:
+            rpm = download_file_resume(rpm_asset["browser_download_url"], tmp_dir / rpm_asset["name"], rpm_asset.get("size", 0))
+            pm = "dnf" if shutil.which("dnf") else "zypper"
+            run_cmd(["sudo", pm, "install", "-y", str(rpm)], check=False)
+            print("  DeepSeek Harness Desktop (GUI) installed/updated!")
+            installed_native = True
+
+    if not installed_native:
+        print(f"  No native DeepSeek Harness Desktop binary matched ({os_name}/{arch}).")
+        print("  Creating a native desktop launcher for DeepSeek Harness Web UI (`dsh web`) instead...")
+        _install_dsh_web_desktop_launcher(sys_info)
+
+
 # ==============================================================================
 # Zero-Duplication Shared Model Store (Ollama Blobs <-> llama-models Links)
 # ==============================================================================
@@ -4596,8 +5056,10 @@ def audit_and_cleanup_duplicates(sys_info: Dict[str, str], backend: str) -> None
     for comp, label in [
         ("opencode_cli", "OpenCode CLI"),
         ("opencode_desktop", "OpenCode Desktop"),
-        ("oppi", "Oppi (Pi Agent)"),
-        ("deepseek_harness", "DeepSeek Harness (dsh)"),
+        ("oppi", "Oppi CLI (Pi)"),
+        ("oppi_desktop", "Oppi Desktop (pi-gui)"),
+        ("deepseek_harness", "DeepSeek CLI (dsh)"),
+        ("deepseek_desktop", "DeepSeek Desktop GUI"),
         ("ollama", "Ollama"),
         ("llamacpp", "llama.cpp (llama-server)"),
     ]:
@@ -5204,9 +5666,9 @@ def sync_all_harness_configs(
     target_harnesses = list(normalize_harnesses(state.get("harnesses", ["opencode"])))
     if (installs["opencode_cli"] or installs["opencode_desktop"]) and "opencode" not in target_harnesses:
         target_harnesses.append("opencode")
-    if installs["oppi"] and "oppi" not in target_harnesses:
+    if (installs["oppi"] or installs["oppi_desktop"]) and "oppi" not in target_harnesses:
         target_harnesses.append("oppi")
-    if installs["deepseek_harness"] and "deepseek_harness" not in target_harnesses:
+    if (installs["deepseek_harness"] or installs["deepseek_desktop"]) and "deepseek_harness" not in target_harnesses:
         target_harnesses.append("deepseek_harness")
 
     chosen_provider: Optional[str] = None
@@ -5938,9 +6400,9 @@ def _prompt_select_harnesses(default_harnesses: Optional[List[str]] = None) -> L
     cur = normalize_harnesses(default_harnesses or ["opencode"])
     cur_label = ", ".join(HARNESS_LABELS[h] for h in cur)
     print("\nChoose AI Coding Harness(es) to install & configure (pick one, comma-separated like 1,2,3, or 4 for All):")
-    print("  1) OpenCode                      — Visual Desktop App + Terminal CLI (`opencode`)")
-    print("  2) Oppi (Pi + Hugging Face Oppi) — Optimized Pi coding agent CLI (`pi` + `huggingface/oppi`)")
-    print("  3) DeepSeek Harness (dsh)        — Modular Cordis agent harness (`dsh web` + CLI / plugins / MCP)")
+    print("  1) OpenCode                      — Desktop GUI (OpenCode Desktop) + Terminal CLI (`opencode`)")
+    print("  2) Oppi (Pi + Hugging Face Oppi) — Desktop GUI (`pi-gui`) + Terminal CLI (`pi` + `huggingface/oppi`)")
+    print("  3) DeepSeek Harness (dsh)        — Desktop GUI (DeepSeek Desktop / Web UI) + Terminal CLI (`dsh`)")
     print("  4) ALL 3 together                — OpenCode + Oppi + DeepSeek Harness sharing the same local models")
     raw = input(f"Select [1-4 or e.g. 1,2,3] (Enter to keep: {cur_label}): ").strip().lower()
     if not raw:
@@ -5961,6 +6423,43 @@ def _prompt_select_harnesses(default_harnesses: Optional[List[str]] = None) -> L
     return chosen or cur
 
 
+def _prompt_select_ui_modes(
+    harnesses: List[str],
+    default_ui: str = "both",
+    default_map: Optional[Dict[str, str]] = None,
+) -> Tuple[str, Dict[str, str]]:
+    """Lets the user choose CLI, Desktop GUI, or Both GUI + CLI across all selected harnesses (or per harness)."""
+    ui_map = normalize_harness_ui_map(default_map, fallback_ui=default_ui)
+    names = ", ".join(HARNESS_LABELS[h].split(" (")[0] for h in harnesses)
+    print(f"\n2) Choose Interface Mode for {names}:")
+    print("  1) Terminal CLI only")
+    print("  2) Visual Desktop App (GUI) only")
+    print("  3) Both Desktop GUI + Terminal CLI [Recommended]")
+    if len(harnesses) > 1:
+        print("  4) Customize GUI vs CLI separately for each harness")
+        u_ch = input("Select [1-4] (default 3): ").strip() or "3"
+    else:
+        u_ch = input("Select [1-3] (default 3): ").strip() or "3"
+
+    if u_ch == "4" and len(harnesses) > 1:
+        for h in harnesses:
+            h_name = HARNESS_LABELS[h]
+            cur_mode = ui_map.get(h, "both")
+            cur_num = {"cli": "1", "gui": "2", "both": "3"}.get(cur_mode, "3")
+            print(f"\n  Interface for {h_name}:")
+            print("    1) Terminal CLI only   2) Desktop GUI only   3) Both GUI + CLI [Recommended]")
+            sub = input(f"  Choose [1-3] (default {cur_num}): ").strip() or cur_num
+            ui_map[h] = {"1": "cli", "2": "gui", "3": "both"}.get(sub, "both")
+        selected_modes = {ui_map[h] for h in harnesses}
+        overall_ui = next(iter(selected_modes)) if len(selected_modes) == 1 else "both"
+        return overall_ui, ui_map
+
+    chosen_ui = {"1": "cli", "2": "gui", "3": "both"}.get(u_ch, "both")
+    for h in harnesses:
+        ui_map[h] = chosen_ui
+    return chosen_ui, ui_map
+
+
 def menu_install_stack(
     sys_info: Dict[str, str],
     ram_gb: float,
@@ -5969,6 +6468,7 @@ def menu_install_stack(
     hw_profile: Optional[Dict] = None,
     express_mode: bool = False,
     cli_harnesses: Optional[List[str]] = None,
+    cli_ui: Optional[str] = None,
 ) -> None:
     hw = hw_profile or detect_hardware_profile(sys_info, ram_gb, gpu_vendor)
     rec = recommend_hardware_defaults(ram_gb, gpu_vendor, hw)
@@ -5989,7 +6489,7 @@ def menu_install_stack(
     if not express_mode:
         print("\n  How would you like to set up?")
         print(f"    1) {ui_green('Express Setup [Recommended for Beginners]')} — 1-click automatic setup for your PC")
-        print("    2) Custom / Advanced Setup                  — Choose harnesses, engines, context size & options manually")
+        print("    2) Custom / Advanced Setup                  — Choose harnesses, GUI/CLI, engines & options manually")
         print("    0) Back")
         mode_ch = input("  Choose [1/2/0] (default 1): ").strip() or "1"
         if mode_ch == "0":
@@ -6000,7 +6500,17 @@ def menu_install_stack(
         harnesses = normalize_harnesses(cli_harnesses) if cli_harnesses else _prompt_select_harnesses(state.get("harnesses", ["opencode"]))
         backend = "both"
         default_provider = "ollama"
-        ui = "both" if "opencode" in harnesses else state.get("ui", "both")
+        if cli_ui:
+            ui = normalize_ui_mode(cli_ui, default="both")
+            harness_ui = normalize_harness_ui_map({h: ui for h in harnesses}, fallback_ui=ui)
+        else:
+            print("\n  Interface Mode for selected harness(es):")
+            print("    1) Both Desktop GUI + Terminal CLI [Recommended]")
+            print("    2) Terminal CLI only")
+            print("    3) Desktop GUI only")
+            ex_ui = input("  Choose [1-3] (default 1 — Both GUI + CLI): ").strip() or "1"
+            ui = {"1": "both", "2": "cli", "3": "gui"}.get(ex_ui, "both")
+            harness_ui = normalize_harness_ui_map({h: ui for h in harnesses}, fallback_ui=ui)
         ctx_size = rec["ctx_size"]
         kv_type = rec["kv_type"]
         local_only = False
@@ -6011,7 +6521,9 @@ def menu_install_stack(
         rec_pack_idx = next((idx for idx, (lbl, _) in enumerate(packs) if "[Recommended]" in lbl), 0)
         rec_pack_label, rec_pack_items = packs[rec_pack_idx]
         rec_model_names = ", ".join(x["ollama"] or x["alias"] for x in rec_pack_items)
-        harness_summary = ", ".join(HARNESS_LABELS[h] for h in harnesses)
+        harness_summary = ", ".join(
+            f"{HARNESS_LABELS[h].split(' (')[0]} [{UI_MODE_LABELS[harness_ui[h]]}]" for h in harnesses
+        )
 
         print(f"\n  {ui_bold('Express Setup Plan (Tailored to Your PC):')}")
         print(f"    • Coding Harness(es): {harness_summary}")
@@ -6045,14 +6557,15 @@ def menu_install_stack(
         backend = {"1": "ollama", "2": "llamacpp", "3": "both"}.get(b_ch, "both")
         default_provider = "llama.cpp" if backend == "llamacpp" else "ollama"
 
-        ui = state.get("ui", "both")
-        if "opencode" in harnesses:
-            print("\n2) Choose OpenCode App Interface:")
-            print("  1) Terminal App (CLI)")
-            print("  2) Visual Desktop App (GUI)")
-            print("  3) Both Desktop App + Terminal CLI [Recommended]")
-            u_ch = input("Select [1-3] (default 3): ").strip() or "3"
-            ui = {"1": "cli", "2": "gui", "3": "both"}.get(u_ch, "both")
+        if cli_ui:
+            ui = normalize_ui_mode(cli_ui, default="both")
+            harness_ui = normalize_harness_ui_map({h: ui for h in harnesses}, fallback_ui=ui)
+        else:
+            ui, harness_ui = _prompt_select_ui_modes(
+                harnesses,
+                default_ui=state.get("ui", "both"),
+                default_map=state.get("harness_ui"),
+            )
 
         ctx_input = input(f"\nContext length (AI short-term memory) [Enter for auto-recommended {rec['ctx_size']}]: ").strip()
         ctx_size = int(ctx_input) if (ctx_input.isdigit() and int(ctx_input) >= 2048) else rec["ctx_size"]
@@ -6071,6 +6584,7 @@ def menu_install_stack(
         "default_provider": default_provider,
         "harnesses": harnesses,
         "ui": ui,
+        "harness_ui": harness_ui,
         "ctx_size": ctx_size,
         "kv_type": kv_type,
         "local_only": local_only,
@@ -6098,14 +6612,23 @@ def menu_install_stack(
         install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"], hw_profile=hw)
 
     if "opencode" in harnesses:
-        if ui in ("cli", "both"):
+        oc_mode = harness_ui["opencode"]
+        if oc_mode in ("cli", "both"):
             install_or_update_opencode_cli(sys_info, installs["opencode_cli"])
-        if ui in ("gui", "both"):
+        if oc_mode in ("gui", "both"):
             install_or_update_opencode_desktop(sys_info, installs["opencode_desktop"])
     if "oppi" in harnesses:
-        install_or_update_oppi(sys_info, installs["oppi"])
+        op_mode = harness_ui["oppi"]
+        if op_mode in ("cli", "both"):
+            install_or_update_oppi(sys_info, installs["oppi"])
+        if op_mode in ("gui", "both"):
+            install_or_update_oppi_desktop(sys_info, installs["oppi_desktop"])
     if "deepseek_harness" in harnesses:
-        install_or_update_deepseek_harness(sys_info, installs["deepseek_harness"])
+        ds_mode = harness_ui["deepseek_harness"]
+        if ds_mode in ("cli", "both"):
+            install_or_update_deepseek_harness(sys_info, installs["deepseek_harness"])
+        if ds_mode in ("gui", "both"):
+            install_or_update_deepseek_desktop(sys_info, installs["deepseek_desktop"])
 
     if selected_pack_items is None:
         packs = get_curated_packs(ram_gb, backend, hw_profile=hw)
@@ -6165,6 +6688,7 @@ def menu_install_stack(
         default_provider=chosen_provider,
         default_model=chosen_model,
         harnesses=harnesses,
+        harness_ui=harness_ui,
     )
 
 
@@ -6329,20 +6853,23 @@ def menu_update_stack(
     while True:
         installs = detect_component_installs(sys_info)
         print("\n--- Update Stack In-Place (Never Installs Duplicate Copies) ---")
-        print("  1) Update ENTIRE Stack (all installed harnesses, engines & resync models)")
-        print("  2) Update / Install OpenCode CLI only")
-        print("  3) Update / Install OpenCode Desktop (GUI) only")
-        print("  4) Update / Install Oppi (Pi + Hugging Face Oppi) only")
-        print("  5) Update / Install DeepSeek Harness (dsh) only")
-        print("  6) Update Ollama only")
-        print("  7) Update llama.cpp (llama-server) only")
-        print("  8) Update / Refresh installed model weights")
-        print("  0) Back")
-        ch = input("Select [0-8]: ").strip()
+        print("  1)  Update ENTIRE Stack (all installed harnesses, engines & resync models)")
+        print("  2)  Update / Install OpenCode CLI only")
+        print("  3)  Update / Install OpenCode Desktop (GUI) only")
+        print("  4)  Update / Install Oppi CLI (Pi + Hugging Face Oppi) only")
+        print("  5)  Update / Install Oppi Desktop GUI (pi-gui) only")
+        print("  6)  Update / Install DeepSeek Harness CLI (dsh) only")
+        print("  7)  Update / Install DeepSeek Harness Desktop (GUI) only")
+        print("  8)  Update Ollama only")
+        print("  9)  Update llama.cpp (llama-server) only")
+        print("  10) Update / Refresh installed model weights")
+        print("  0)  Back")
+        ch = input("Select [0-10]: ").strip()
 
         if ch == "0":
             return
         elif ch == "1":
+            h_ui = normalize_harness_ui_map(state.get("harness_ui"), fallback_ui=state.get("ui", "both"))
             if installs["ollama"] or backend in ("ollama", "both"):
                 install_or_update_ollama(
                     sys_info, gpu_vendor, installs["ollama"],
@@ -6360,10 +6887,14 @@ def menu_update_stack(
                 install_or_update_opencode_cli(sys_info, installs["opencode_cli"])
             if installs["opencode_desktop"]:
                 install_or_update_opencode_desktop(sys_info, installs["opencode_desktop"])
-            if installs["oppi"] or "oppi" in state.get("harnesses", []):
+            if installs["oppi"] or ("oppi" in state.get("harnesses", []) and h_ui["oppi"] in ("cli", "both")):
                 install_or_update_oppi(sys_info, installs["oppi"])
-            if installs["deepseek_harness"] or "deepseek_harness" in state.get("harnesses", []):
+            if installs["oppi_desktop"] or ("oppi" in state.get("harnesses", []) and h_ui["oppi"] in ("gui", "both")):
+                install_or_update_oppi_desktop(sys_info, installs["oppi_desktop"])
+            if installs["deepseek_harness"] or ("deepseek_harness" in state.get("harnesses", []) and h_ui["deepseek_harness"] in ("cli", "both")):
                 install_or_update_deepseek_harness(sys_info, installs["deepseek_harness"])
+            if installs["deepseek_desktop"] or ("deepseek_harness" in state.get("harnesses", []) and h_ui["deepseek_harness"] in ("gui", "both")):
+                install_or_update_deepseek_desktop(sys_info, installs["deepseek_desktop"])
             sync_all_harness_configs(
                 sys_info,
                 state,
@@ -6395,17 +6926,29 @@ def menu_update_stack(
                 save_state(state)
             sync_oppi_config(backend=backend, ctx_limit=ctx_size, default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
         elif ch == "5":
+            install_or_update_oppi_desktop(sys_info, installs["oppi_desktop"])
+            if "oppi" not in state.get("harnesses", []):
+                state["harnesses"] = normalize_harnesses(list(state.get("harnesses", [])) + ["oppi"])
+                save_state(state)
+            sync_oppi_config(backend=backend, ctx_limit=ctx_size, default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
+        elif ch == "6":
             install_or_update_deepseek_harness(sys_info, installs["deepseek_harness"])
             if "deepseek_harness" not in state.get("harnesses", []):
                 state["harnesses"] = normalize_harnesses(list(state.get("harnesses", [])) + ["deepseek_harness"])
                 save_state(state)
             sync_deepseek_harness_config(sys_info=sys_info, backend=backend, ctx_limit=ctx_size, default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
-        elif ch == "6":
+        elif ch == "7":
+            install_or_update_deepseek_desktop(sys_info, installs["deepseek_desktop"])
+            if "deepseek_harness" not in state.get("harnesses", []):
+                state["harnesses"] = normalize_harnesses(list(state.get("harnesses", [])) + ["deepseek_harness"])
+                save_state(state)
+            sync_deepseek_harness_config(sys_info=sys_info, backend=backend, ctx_limit=ctx_size, default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
+        elif ch == "8":
             install_or_update_ollama(
                 sys_info, gpu_vendor, installs["ollama"],
                 ctx_size=ctx_size, kv_type=kv_type, keep_alive=ollama_keep_alive, hw_profile=hw_profile,
             )
-        elif ch == "7":
+        elif ch == "9":
             install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"], hw_profile=hw_profile)
             if backend in ("llamacpp", "both"):
                 sync_shared_models_between_engines(backend)
@@ -6422,7 +6965,7 @@ def menu_update_stack(
                     default_provider=default_provider,
                     fallback_model=hw_rec["default_fallback_model"],
                 )
-        elif ch == "8":
+        elif ch == "10":
             ol_models = get_installed_ollama_models()
             if ol_models:
                 ensure_ollama_running(sys_info)
@@ -6769,7 +7312,7 @@ def uninstall_opencode_desktop_component(sys_info: Dict[str, str], installs: Lis
 
 def uninstall_oppi_component(sys_info: Dict[str, str], installs: List[Dict], remove_config: bool = False) -> None:
     """Removes detected Oppi (Pi coding agent CLI) installations and optionally ~/.pi."""
-    print("\n==> Removing Oppi (Pi Coding Agent + Hugging Face Oppi)...")
+    print("\n==> Removing Oppi CLI (Pi Coding Agent + Hugging Face Oppi)...")
     for item in installs:
         remove_component_installation("oppi", item, sys_info)
     pi_bin_dir = Path.home() / ".pi" / "bin"
@@ -6781,13 +7324,35 @@ def uninstall_oppi_component(sys_info: Dict[str, str], installs: List[Dict], rem
             _safe_remove_path(pi_root)
 
 
+def uninstall_oppi_desktop_component(sys_info: Dict[str, str], installs: List[Dict]) -> None:
+    """Removes detected Oppi Desktop GUI (pi-gui) installations and desktop entries."""
+    print("\n==> Removing Oppi Desktop GUI (pi-gui)...")
+    for item in installs:
+        remove_component_installation("oppi_desktop", item, sys_info)
+    if sys_info["os"] == "linux":
+        desktop_entry = Path.home() / ".local" / "share" / "applications" / "pi-gui.desktop"
+        if desktop_entry.exists():
+            _safe_remove_path(desktop_entry)
+
+
 def uninstall_deepseek_harness_component(sys_info: Dict[str, str], installs: List[Dict], remove_config: bool = False) -> None:
-    """Removes detected DeepSeek Harness (dsh) installations and optionally ~/.dsh."""
-    print("\n==> Removing DeepSeek Harness (dsh — @deepseek-ai/dsh)...")
+    """Removes detected DeepSeek Harness (dsh) CLI installations and optionally ~/.dsh."""
+    print("\n==> Removing DeepSeek Harness CLI (dsh — @deepseek-ai/dsh)...")
     for item in installs:
         remove_component_installation("deepseek_harness", item, sys_info)
     if remove_config and DSH_CONFIG_DIR.exists():
         _safe_remove_path(DSH_CONFIG_DIR)
+
+
+def uninstall_deepseek_desktop_component(sys_info: Dict[str, str], installs: List[Dict]) -> None:
+    """Removes detected DeepSeek Harness Desktop GUI installations and launchers."""
+    print("\n==> Removing DeepSeek Harness Desktop (GUI)...")
+    for item in installs:
+        remove_component_installation("deepseek_desktop", item, sys_info)
+    if sys_info["os"] == "linux":
+        desktop_entry = Path.home() / ".local" / "share" / "applications" / "deepseek-harness-desktop.desktop"
+        if desktop_entry.exists():
+            _safe_remove_path(desktop_entry)
 
 
 def remove_ollama_model_stores(sys_info: Dict[str, str]) -> None:
@@ -6982,8 +7547,10 @@ def menu_uninstall_stack(
         print("  Detected Components & Storage:")
         print(f"    - OpenCode CLI     : {_fmt_list(installs['opencode_cli'])}")
         print(f"    - OpenCode Desktop : {_fmt_list(installs['opencode_desktop'])}")
-        print(f"    - Oppi (Pi Agent)  : {_fmt_list(installs['oppi'])} (config: {_format_bytes(pi_bytes)})")
-        print(f"    - DeepSeek (dsh)   : {_fmt_list(installs['deepseek_harness'])} (config: {_format_bytes(dsh_bytes)})")
+        print(f"    - Oppi CLI (Pi)    : {_fmt_list(installs['oppi'])} (config: {_format_bytes(pi_bytes)})")
+        print(f"    - Oppi Desktop GUI : {_fmt_list(installs['oppi_desktop'])}")
+        print(f"    - DeepSeek CLI     : {_fmt_list(installs['deepseek_harness'])} (config: {_format_bytes(dsh_bytes)})")
+        print(f"    - DeepSeek GUI     : {_fmt_list(installs['deepseek_desktop'])}")
         print(f"    - Ollama           : {_fmt_list(installs['ollama'])}")
         print(f"    - llama.cpp        : {_fmt_list(installs['llamacpp'])}")
         print(f"    - Ollama Models    : {len(ol_roots)} dir(s), {_format_bytes(ol_models_bytes)} ({len(ol_models_list)} model(s))")
@@ -7006,8 +7573,8 @@ def menu_uninstall_stack(
             total_model_bytes = ol_models_bytes + lc_bytes
             print("\n  [WARNING] FULL REMOVAL will permanently stop and delete:")
             print("    - OpenCode CLI & OpenCode Desktop (GUI)")
-            print("    - Oppi (Pi Coding Agent + ~/.pi config)")
-            print("    - DeepSeek Harness (dsh + ~/.dsh config)")
+            print("    - Oppi CLI (Pi Coding Agent), Oppi Desktop GUI (pi-gui) & ~/.pi config")
+            print("    - DeepSeek Harness CLI (dsh), DeepSeek Desktop GUI & ~/.dsh config")
             print("    - Ollama engine, system services & environment overrides")
             print("    - llama.cpp (llama-server / llama-cli) & background services")
             print(f"    - ALL downloaded AI models ({_format_bytes(total_model_bytes)} across Ollama stores + {mdir})")
@@ -7027,7 +7594,9 @@ def menu_uninstall_stack(
             uninstall_ollama_component(sys_info, installs["ollama"])
             uninstall_opencode_cli_component(sys_info, installs["opencode_cli"])
             uninstall_opencode_desktop_component(sys_info, installs["opencode_desktop"])
+            uninstall_oppi_desktop_component(sys_info, installs["oppi_desktop"])
             uninstall_oppi_component(sys_info, installs["oppi"], remove_config=True)
+            uninstall_deepseek_desktop_component(sys_info, installs["deepseek_desktop"])
             uninstall_deepseek_harness_component(sys_info, installs["deepseek_harness"], remove_config=True)
             remove_ollama_model_stores(sys_info)
             remove_llama_models_dir()
@@ -7042,8 +7611,10 @@ def menu_uninstall_stack(
             options: List[Tuple[str, str]] = [
                 ("opencode_cli", f"OpenCode CLI ({'installed' if installs['opencode_cli'] else 'not found'})"),
                 ("opencode_desktop", f"OpenCode Desktop GUI ({'installed' if installs['opencode_desktop'] else 'not found'})"),
-                ("oppi", f"Oppi / Pi coding agent + ~/.pi config ({'installed' if installs['oppi'] else 'not found'}, {_format_bytes(pi_bytes)})"),
-                ("deepseek_harness", f"DeepSeek Harness (dsh) + ~/.dsh config ({'installed' if installs['deepseek_harness'] else 'not found'}, {_format_bytes(dsh_bytes)})"),
+                ("oppi", f"Oppi CLI / Pi coding agent ({'installed' if installs['oppi'] else 'not found'}, config {_format_bytes(pi_bytes)})"),
+                ("oppi_desktop", f"Oppi Desktop GUI / pi-gui ({'installed' if installs['oppi_desktop'] else 'not found'})"),
+                ("deepseek_harness", f"DeepSeek Harness CLI / dsh ({'installed' if installs['deepseek_harness'] else 'not found'}, config {_format_bytes(dsh_bytes)})"),
+                ("deepseek_desktop", f"DeepSeek Harness Desktop GUI ({'installed' if installs['deepseek_desktop'] else 'not found'})"),
                 ("ollama", f"Ollama engine & service ({'installed' if installs['ollama'] else 'not found'})"),
                 ("llamacpp", f"llama.cpp / llama-server & service ({'installed' if installs['llamacpp'] else 'not found'})"),
                 ("ollama_models", f"Ollama downloaded models ({_format_bytes(ol_models_bytes)}, {len(ol_models_list)} model(s))"),
@@ -7095,10 +7666,16 @@ def menu_uninstall_stack(
                 uninstall_opencode_cli_component(sys_info, installs["opencode_cli"])
             if "opencode_desktop" in selected_keys:
                 uninstall_opencode_desktop_component(sys_info, installs["opencode_desktop"])
+            if "oppi_desktop" in selected_keys:
+                uninstall_oppi_desktop_component(sys_info, installs["oppi_desktop"])
             if "oppi" in selected_keys:
-                uninstall_oppi_component(sys_info, installs["oppi"], remove_config=True)
+                rm_pi_cfg = ("oppi_desktop" in selected_keys or not installs["oppi_desktop"])
+                uninstall_oppi_component(sys_info, installs["oppi"], remove_config=rm_pi_cfg)
+            if "deepseek_desktop" in selected_keys:
+                uninstall_deepseek_desktop_component(sys_info, installs["deepseek_desktop"])
             if "deepseek_harness" in selected_keys:
-                uninstall_deepseek_harness_component(sys_info, installs["deepseek_harness"], remove_config=True)
+                rm_dsh_cfg = ("deepseek_desktop" in selected_keys or not installs["deepseek_desktop"])
+                uninstall_deepseek_harness_component(sys_info, installs["deepseek_harness"], remove_config=rm_dsh_cfg)
             if "ollama_models" in selected_keys:
                 remove_ollama_model_stores(sys_info)
             if "llama_models" in selected_keys:
@@ -7116,9 +7693,9 @@ def menu_uninstall_stack(
                 rem_harnesses: List[str] = []
                 if remaining["opencode_cli"] or remaining["opencode_desktop"]:
                     rem_harnesses.append("opencode")
-                if remaining["oppi"]:
+                if remaining["oppi"] or remaining["oppi_desktop"]:
                     rem_harnesses.append("oppi")
-                if remaining["deepseek_harness"]:
+                if remaining["deepseek_harness"] or remaining["deepseek_desktop"]:
                     rem_harnesses.append("deepseek_harness")
                 has_any_harness = bool(rem_harnesses)
 
@@ -7181,6 +7758,12 @@ def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default="",
         help="Comma-separated harnesses for setup: opencode, oppi, deepseek (or 'all'), e.g. --harnesses opencode,oppi,deepseek",
     )
+    parser.add_argument(
+        "--ui",
+        type=str,
+        default="",
+        help="Interface mode for selected harnesses: both (GUI + CLI), gui (Desktop App only), or cli (Terminal only)",
+    )
     parser.add_argument("--status", action="store_true", help="Print a quick plain-English hardware & AI stack status summary and exit")
     parser.add_argument("--doctor", action="store_true", help="Run connection diagnostics & automatic repair immediately")
     parser.add_argument("--start", action="store_true", help="Start configured AI engines and exit")
@@ -7210,10 +7793,9 @@ def _print_quick_status(
     print(f"  Memory/Disk : {ram_gb} GiB RAM | {hw_profile['physical_cores']}C/{hw_profile['cpu_threads']}T CPU | {get_free_disk_gb()} GiB free disk")
     print(f"  PC Rating   : {ui_cyan(tier)} — {tier_desc}")
     print(f"  Recommended : ctx={hw_rec['ctx_size']:,}, kv={hw_rec['kv_type']}, accel={hw_profile['accel_backend']}")
-    print(f"  OpenCode CLI: {'Installed' if installs['opencode_cli'] else 'Not installed'}")
-    print(f"  OpenCode App: {'Installed' if installs['opencode_desktop'] else 'Not installed'}")
-    print(f"  Oppi (Pi)   : {oppi_status}")
-    print(f"  DeepSeek dsh: {'Installed' if installs['deepseek_harness'] else 'Not installed'}")
+    print(f"  OpenCode    : CLI: {'Installed' if installs['opencode_cli'] else 'Not installed'} | Desktop GUI: {'Installed' if installs['opencode_desktop'] else 'Not installed'}")
+    print(f"  Oppi (Pi)   : CLI: {oppi_status} | Desktop GUI (pi-gui): {'Installed' if installs['oppi_desktop'] else 'Not installed'}")
+    print(f"  DeepSeek    : CLI (dsh): {'Installed' if installs['deepseek_harness'] else 'Not installed'} | Desktop GUI: {'Installed' if installs['deepseek_desktop'] else 'Not installed'}")
     print(f"  Ollama      : {'Running' if ol_up else ('Stopped' if installs['ollama'] else 'Not installed')}")
     print(f"  llama.cpp   : {'Running' if lc_up else ('Stopped' if installs['llamacpp'] else 'Not installed')}")
     print(f"  Auto-Unload : {'Active' if reaper_up else 'Inactive'}")
@@ -7230,6 +7812,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     hw_rec = recommend_hardware_defaults(ram_gb, gpu_vendor, hw_profile)
     state = load_state(default_ctx=hw_rec["ctx_size"], default_kv=hw_rec["kv_type"])
     cli_harnesses = normalize_harnesses(args.harnesses) if args.harnesses else None
+    cli_ui = normalize_ui_mode(args.ui) if args.ui else None
 
     if args.status:
         installs = detect_component_installs(sys_info)
@@ -7261,7 +7844,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     if args.express:
         menu_install_stack(
             sys_info, ram_gb, gpu_vendor, state,
-            hw_profile=hw_profile, express_mode=True, cli_harnesses=cli_harnesses,
+            hw_profile=hw_profile, express_mode=True, cli_harnesses=cli_harnesses, cli_ui=cli_ui,
         )
         return
 
@@ -7305,7 +7888,11 @@ def main(argv: Optional[List[str]] = None) -> None:
             if not lst:
                 return ui_dim("Not installed")
             dup_tag = ui_yellow(f" [DUPLICATES: {len(lst)}!]") if len(lst) > 1 else ""
-            ver = get_tool_version(cmd_name, lst) if key != "opencode_desktop" else f"Installed ({lst[0]['source']})"
+            ver = (
+                f"Installed ({lst[0]['source']})"
+                if key in ("opencode_desktop", "oppi_desktop", "deepseek_desktop")
+                else get_tool_version(cmd_name, lst)
+            )
             if key == "oppi":
                 oppi_tag = " + HF Oppi" if is_oppi_extension_configured() else " (Oppi not synced)"
                 ver = f"{ver}{oppi_tag}"
@@ -7338,16 +7925,18 @@ def main(argv: Optional[List[str]] = None) -> None:
             installs["opencode_cli"]
             or installs["opencode_desktop"]
             or installs["oppi"]
+            or installs["oppi_desktop"]
             or installs["deepseek_harness"]
+            or installs["deepseek_desktop"]
         )
         has_any_engine = bool(installs["ollama"] or installs["llamacpp"])
         ready_cmds: List[str] = []
         if installs["opencode_cli"] or installs["opencode_desktop"]:
             ready_cmds.append("`opencode`")
-        if installs["oppi"]:
-            ready_cmds.append("`pi` (Oppi)")
-        if installs["deepseek_harness"]:
-            ready_cmds.append("`dsh web`")
+        if installs["oppi"] or installs["oppi_desktop"]:
+            ready_cmds.append("`pi` / `pi-gui`")
+        if installs["deepseek_harness"] or installs["deepseek_desktop"]:
+            ready_cmds.append("`dsh web` / DeepSeek Desktop")
 
         if not has_any_app and not has_any_engine:
             overall_status = ui_cyan("New PC detected — choose Option 1 for 1-Click Express Setup!")
@@ -7362,7 +7951,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         lc_state = ui_green("Running") if lc_up else (ui_yellow("Stopped") if installs["llamacpp"] else ui_dim("Off"))
 
         print("\n" + "=" * 80)
-        print(f"  {ui_bold('Local AI Coding Stack Manager')} {ui_dim(f'v{APP_VERSION} • OpenCode / Oppi / DeepSeek + Ollama / llama.cpp')}")
+        print(f"  {ui_bold('Local AI Coding Stack Manager')} {ui_dim(f'v{APP_VERSION} • OpenCode / Oppi / DeepSeek (GUI+CLI) + Ollama / llama.cpp')}")
         print("=" * 80)
         print(f"  Status   : {overall_status}")
         print(f"  Your PC  : {sys_info['os']} ({sys_info['distro']}, {sys_info['arch']}) | {hw_profile['gpu_label']}")
@@ -7374,14 +7963,15 @@ def main(argv: Optional[List[str]] = None) -> None:
             print(f"  {ui_yellow('[NOTICE]')} : Hardware change detected since last setup — use Option #7 to re-tune defaults.")
         print("-" * 80)
         print(f"  OpenCode : CLI: {fmt_inst('opencode_cli', 'opencode')} | Desktop App: {fmt_inst('opencode_desktop', 'opencode-desktop')}")
-        print(f"  Harnesses: Oppi (Pi): {fmt_inst('oppi', 'pi')} | DeepSeek (dsh): {fmt_inst('deepseek_harness', 'dsh')}")
+        print(f"  Oppi (Pi): CLI: {fmt_inst('oppi', 'pi')} | Desktop App (pi-gui): {fmt_inst('oppi_desktop', 'pi-gui')}")
+        print(f"  DeepSeek : CLI: {fmt_inst('deepseek_harness', 'dsh')} | Desktop App: {fmt_inst('deepseek_desktop', 'deepseek-harness-desktop')}")
         print(f"  Ollama   : {fmt_inst('ollama', 'ollama')} ({ol_state} :{OLLAMA_PORT}{ol_warn})")
         print(f"  llama.cpp: {fmt_inst('llamacpp', 'llama-server')} ({lc_state} :{LLAMA_PORT}{lc_warn})")
         print(f"  Settings : Engine={cur_backend} (default: {state.get('default_provider', 'ollama')}) | Memory={state.get('ctx_size', hw_rec['ctx_size']):,} tokens ({state.get('kv_type', hw_rec['kv_type'])})")
         print(f"  Cleanup  : Auto-Unload {reaper_str}")
         print("-" * 80)
-        print(f"  {ui_bold('1)')} Quick Setup / Install AI Stack          {ui_dim('(OpenCode, Oppi & DeepSeek Harness)')}")
-        print(f"  {ui_bold('2)')} Check for Updates / Add a Harness       {ui_dim('(Update or add OpenCode/Oppi/dsh/engines)')}")
+        print(f"  {ui_bold('1)')} Quick Setup / Install AI Stack          {ui_dim('(OpenCode, Oppi & DeepSeek — GUI + CLI)')}")
+        print(f"  {ui_bold('2)')} Check for Updates / Add a Harness       {ui_dim('(Update or add any GUI/CLI harness/engine)')}")
         print(f"  {ui_bold('3)')} Download More AI Models                 {ui_dim('(Free local models matched to your PC)')}")
         print(f"  {ui_bold('4)')} Clean Up Duplicates & Free Disk Space   {ui_dim('(Remove duplicate installs/temp files)')}")
         print(f"  {ui_bold('5)')} Refresh & Sync Models with Harnesses    {ui_dim('(Sync OpenCode, Oppi & DeepSeek configs)')}")
@@ -7411,7 +8001,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             elif ch in ("h", "?", "help"):
                 menu_beginners_guide(sys_info, ram_gb, hw_profile)
             elif ch == "1":
-                menu_install_stack(sys_info, ram_gb, gpu_vendor, state, hw_profile=hw_profile, cli_harnesses=cli_harnesses)
+                menu_install_stack(sys_info, ram_gb, gpu_vendor, state, hw_profile=hw_profile, cli_harnesses=cli_harnesses, cli_ui=cli_ui)
                 hw_changed = False
             elif ch == "2":
                 menu_update_stack(sys_info, gpu_vendor, state, hw_profile=hw_profile)

@@ -24,13 +24,15 @@ import {
 type OsKey = 'windows' | 'macos' | 'linux';
 type GpuKey = 'nvidia' | 'amd_dgpu' | 'amd_apu' | 'apple_silicon' | 'intel_arc' | 'cpu';
 type HarnessKey = 'opencode' | 'oppi' | 'deepseek';
+type UiMode = 'both' | 'gui' | 'cli';
 
 interface HarnessOption {
   id: HarnessKey;
   name: string;
   badge: string;
   tagline: string;
-  launchCmd: string;
+  guiName: string;
+  cliCmd: string;
   configPath: string;
 }
 
@@ -53,27 +55,51 @@ const HARNESS_OPTIONS: HarnessOption[] = [
     name: 'OpenCode',
     badge: 'Desktop GUI + CLI',
     tagline:
-      'Visual desktop app and fast terminal TUI with Plan/Build modes and live /models switching.',
-    launchCmd: 'opencode',
+      'Visual desktop app (OpenCode Desktop) and fast terminal TUI with Plan/Build modes and live /models switching.',
+    guiName: 'OpenCode Desktop',
+    cliCmd: 'opencode',
     configPath: '~/.config/opencode/opencode.json',
   },
   {
     id: 'oppi',
     name: 'Oppi (Pi + HF Oppi)',
-    badge: 'Optimized Agent CLI',
+    badge: 'Desktop GUI + CLI',
     tagline:
-      'Hugging Face’s benchmark-tuned Oppi extension on top of the Pi coding agent for multi-file edits & shell loops.',
-    launchCmd: 'pi',
+      'Visual desktop app (pi-gui) and Hugging Face’s benchmark-tuned Oppi CLI on top of the Pi coding agent.',
+    guiName: 'pi-gui Desktop',
+    cliCmd: 'pi',
     configPath: '~/.pi/agent/models.json',
   },
   {
     id: 'deepseek',
     name: 'DeepSeek Harness (dsh)',
-    badge: 'Web UI + Modular CLI',
+    badge: 'Desktop GUI + Web + CLI',
     tagline:
-      'DeepSeek’s Cordis plugin-based coding harness with a local Web UI, subagents, MCP servers & headless tasks.',
-    launchCmd: 'dsh web',
+      'Native DeepSeek Harness Desktop GUI, local Web UI (dsh web), and Cordis plugin-based CLI with MCP & headless tasks.',
+    guiName: 'DeepSeek Desktop / dsh web',
+    cliCmd: 'dsh',
     configPath: '~/.dsh/cordis.patch.yml',
+  },
+];
+
+const UI_MODE_OPTIONS: { id: UiMode; label: string; shortLabel: string; hint: string }[] = [
+  {
+    id: 'both',
+    label: 'Both GUI + CLI (Recommended)',
+    shortLabel: 'Desktop GUI + Terminal CLI',
+    hint: 'Installs both the visual Desktop App and Terminal CLI for every selected harness.',
+  },
+  {
+    id: 'gui',
+    label: 'Desktop GUI Only',
+    shortLabel: 'Desktop GUI only',
+    hint: 'Installs visual desktop apps (OpenCode Desktop, pi-gui, DeepSeek Desktop / Web launcher).',
+  },
+  {
+    id: 'cli',
+    label: 'Terminal CLI Only',
+    shortLabel: 'Terminal CLI only',
+    hint: 'Lightweight terminal-only setup (opencode, pi + HF Oppi, dsh CLI).',
   },
 ];
 
@@ -127,14 +153,14 @@ const GLOSSARY_ITEMS = [
       'A private AI coding assistant app with both a visual Desktop GUI and a fast terminal interface (`opencode`) — zero subscription fees.',
   },
   {
-    term: 'Oppi (Pi + Hugging Face Oppi)',
+    term: 'Oppi (pi-gui Desktop + Pi CLI)',
     plain:
-      'Hugging Face’s optimized coding agent package (`git:github.com/huggingface/oppi`) built on the Pi CLI (`pi`), tuned for multi-file edits and shell execution.',
+      'Hugging Face’s optimized coding agent package (`git:github.com/huggingface/oppi`) available as both a visual Desktop App (`pi-gui`) and a fast Terminal CLI (`pi`).',
   },
   {
-    term: 'DeepSeek Harness (`dsh`)',
+    term: 'DeepSeek Harness (Desktop GUI + `dsh` CLI)',
     plain:
-      'DeepSeek’s open-source Cordis agent harness (`@deepseek-ai/dsh`) offering a local Web UI (`dsh web`), MCP tools, plugins, and headless CLI tasks.',
+      'DeepSeek’s open-source Cordis agent harness (`@deepseek-ai/dsh`) with a native Desktop App, local Web UI (`dsh web`), MCP tools, plugins, and headless CLI tasks.',
   },
   {
     term: 'Ollama & llama.cpp (The AI Engines)',
@@ -149,14 +175,14 @@ const GLOSSARY_ITEMS = [
   {
     term: 'Auto-Unload (Automatic Memory Cleanup)',
     plain:
-      'AI models use memory while you code. Seconds after you close OpenCode, Oppi (`pi`), or DeepSeek Harness (`dsh`), our lightweight watcher clears that memory so your PC stays fast.',
+      'AI models use memory while you code. Seconds after you close OpenCode, Oppi (`pi` / `pi-gui`), or DeepSeek Harness (`dsh` / Desktop), our lightweight watcher clears that memory so your PC stays fast.',
   },
 ];
 
 const FAQ_ITEMS = [
   {
-    q: 'Can I install OpenCode, Oppi, and DeepSeek Harness together?',
-    a: 'Yes! You can install any single harness or all three together. The manager wires OpenCode (~/.config/opencode/opencode.json), Oppi (~/.pi/agent/models.json), and DeepSeek Harness (~/.dsh/cordis.patch.yml) to the exact same local Ollama and llama.cpp engines so models are only downloaded once.',
+    q: 'Can I set up both Desktop GUI and CLI for OpenCode, Oppi, and DeepSeek Harness?',
+    a: 'Yes! All three harnesses support Desktop GUI, Terminal CLI, or both together — and you can even customize GUI vs. CLI per harness during Custom Setup. Everything shares the exact same local Ollama and llama.cpp engines with zero duplicate model downloads.',
   },
   {
     q: 'Is this really free and 100% private?',
@@ -261,6 +287,7 @@ export default function App() {
     'oppi',
     'deepseek',
   ]);
+  const [uiMode, setUiMode] = useState<UiMode>('both');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
 
@@ -280,15 +307,21 @@ export default function App() {
   };
 
   const harnessesFlag = useMemo(() => {
-    if (selectedHarnesses.length === HARNESS_OPTIONS.length) {
-      return '--harnesses all';
-    }
-    return `--harnesses ${selectedHarnesses.join(',')}`;
-  }, [selectedHarnesses]);
+    const hPart =
+      selectedHarnesses.length === HARNESS_OPTIONS.length
+        ? '--harnesses all'
+        : `--harnesses ${selectedHarnesses.join(',')}`;
+    return `${hPart} --ui ${uiMode}`;
+  }, [selectedHarnesses, uiMode]);
 
   const activeHarnessObjects = useMemo(
     () => HARNESS_OPTIONS.filter((h) => selectedHarnesses.includes(h.id)),
     [selectedHarnesses]
+  );
+
+  const activeUiOption = useMemo(
+    () => UI_MODE_OPTIONS.find((u) => u.id === uiMode) ?? UI_MODE_OPTIONS[0],
+    [uiMode]
   );
 
   const oneLineCmd = useMemo(() => {
@@ -449,9 +482,16 @@ export default function App() {
                     <p className="mt-2 text-xs leading-relaxed text-zinc-400">{harness.tagline}</p>
                   </div>
                   <div className="mt-3 space-y-1 border-t border-zinc-800/80 pt-2.5 font-mono text-[11px] text-zinc-400">
-                    <div>
-                      Run: <span className="text-zinc-200">{harness.launchCmd}</span>
-                    </div>
+                    {(uiMode === 'gui' || uiMode === 'both') && (
+                      <div className="truncate" title={harness.guiName}>
+                        GUI: <span className="text-zinc-200">{harness.guiName}</span>
+                      </div>
+                    )}
+                    {(uiMode === 'cli' || uiMode === 'both') && (
+                      <div>
+                        CLI: <span className="text-zinc-200">{harness.cliCmd}</span>
+                      </div>
+                    )}
                     <div className="truncate" title={harness.configPath}>
                       Cfg: <span className="text-zinc-300">{harness.configPath}</span>
                     </div>
@@ -459,6 +499,29 @@ export default function App() {
                 </button>
               );
             })}
+          </div>
+
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800/90 bg-zinc-950/70 p-4">
+            <div>
+              <div className="text-xs font-semibold text-white">Interface Mode (All Selected Harnesses)</div>
+              <p className="mt-0.5 text-xs text-zinc-400">{activeUiOption.hint}</p>
+            </div>
+            <div className="inline-flex flex-wrap rounded-xl border border-zinc-800 bg-zinc-900 p-1">
+              {UI_MODE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setUiMode(opt.id)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    uiMode === opt.id
+                      ? 'bg-emerald-500 text-zinc-950 shadow'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
         </section>
 
@@ -666,6 +729,10 @@ export default function App() {
                   <dd className="text-right font-medium text-white">
                     {activeHarnessObjects.map((h) => h.name).join(' + ')}
                   </dd>
+                </div>
+                <div className="flex justify-between gap-2 border-b border-zinc-800/70 pb-1.5">
+                  <dt className="text-zinc-400">Interface Mode</dt>
+                  <dd className="font-medium text-emerald-300">{activeUiOption.shortLabel}</dd>
                 </div>
                 <div className="flex justify-between gap-2 border-b border-zinc-800/70 pb-1.5">
                   <dt className="text-zinc-400">Hardware Acceleration</dt>
