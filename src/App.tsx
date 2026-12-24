@@ -13,6 +13,7 @@ import {
   Download,
   HelpCircle,
   Laptop,
+  Layers,
   Monitor,
   ShieldCheck,
   Sparkles,
@@ -22,6 +23,16 @@ import {
 
 type OsKey = 'windows' | 'macos' | 'linux';
 type GpuKey = 'nvidia' | 'amd_dgpu' | 'amd_apu' | 'apple_silicon' | 'intel_arc' | 'cpu';
+type HarnessKey = 'opencode' | 'oppi' | 'deepseek';
+
+interface HarnessOption {
+  id: HarnessKey;
+  name: string;
+  badge: string;
+  tagline: string;
+  launchCmd: string;
+  configPath: string;
+}
 
 interface PcPreset {
   id: string;
@@ -35,6 +46,36 @@ interface PcPreset {
 const REPO_URL = 'https://github.com/weronedatabase-tech/Install-AI-Stack';
 const RAW_SCRIPT_URL =
   'https://raw.githubusercontent.com/weronedatabase-tech/Install-AI-Stack/main/ai_stack_manager.py';
+
+const HARNESS_OPTIONS: HarnessOption[] = [
+  {
+    id: 'opencode',
+    name: 'OpenCode',
+    badge: 'Desktop GUI + CLI',
+    tagline:
+      'Visual desktop app and fast terminal TUI with Plan/Build modes and live /models switching.',
+    launchCmd: 'opencode',
+    configPath: '~/.config/opencode/opencode.json',
+  },
+  {
+    id: 'oppi',
+    name: 'Oppi (Pi + HF Oppi)',
+    badge: 'Optimized Agent CLI',
+    tagline:
+      'Hugging Face’s benchmark-tuned Oppi extension on top of the Pi coding agent for multi-file edits & shell loops.',
+    launchCmd: 'pi',
+    configPath: '~/.pi/agent/models.json',
+  },
+  {
+    id: 'deepseek',
+    name: 'DeepSeek Harness (dsh)',
+    badge: 'Web UI + Modular CLI',
+    tagline:
+      'DeepSeek’s Cordis plugin-based coding harness with a local Web UI, subagents, MCP servers & headless tasks.',
+    launchCmd: 'dsh web',
+    configPath: '~/.dsh/cordis.patch.yml',
+  },
+];
 
 const PC_PRESETS: PcPreset[] = [
   {
@@ -81,14 +122,24 @@ const PC_PRESETS: PcPreset[] = [
 
 const GLOSSARY_ITEMS = [
   {
-    term: 'OpenCode (The App You Use)',
+    term: 'OpenCode (Desktop App + Terminal CLI)',
     plain:
-      'Your private AI assistant app — similar to ChatGPT or GitHub Copilot, except it runs locally on your own PC with zero subscription fees.',
+      'A private AI coding assistant app with both a visual Desktop GUI and a fast terminal interface (`opencode`) — zero subscription fees.',
+  },
+  {
+    term: 'Oppi (Pi + Hugging Face Oppi)',
+    plain:
+      'Hugging Face’s optimized coding agent package (`git:github.com/huggingface/oppi`) built on the Pi CLI (`pi`), tuned for multi-file edits and shell execution.',
+  },
+  {
+    term: 'DeepSeek Harness (`dsh`)',
+    plain:
+      'DeepSeek’s open-source Cordis agent harness (`@deepseek-ai/dsh`) offering a local Web UI (`dsh web`), MCP tools, plugins, and headless CLI tasks.',
   },
   {
     term: 'Ollama & llama.cpp (The AI Engines)',
     plain:
-      'Behind-the-scenes programs that actually run AI models on your graphics card or processor. The installer configures both and shares model files so nothing is duplicated.',
+      'Behind-the-scenes engines that run AI models on your graphics card or CPU. All selected harnesses share the same local engines and model files with zero duplication.',
   },
   {
     term: 'AI Models (3B, 12B, 35B, etc.)',
@@ -96,37 +147,36 @@ const GLOSSARY_ITEMS = [
       'The AI "brains" you download once. Smaller numbers (3B–9B) are fast and fit on everyday laptops; larger numbers (14B–120B) are smarter and need more GPU or unified memory.',
   },
   {
-    term: 'Context Length (Short-Term Memory)',
-    plain:
-      'How much code and chat history the AI can read at once. Our setup automatically picks a safe size so your PC stays fast and never crashes.',
-  },
-  {
     term: 'Auto-Unload (Automatic Memory Cleanup)',
     plain:
-      'AI models use memory while you chat. A few seconds after you close OpenCode, our lightweight helper automatically clears that memory so games and other apps run at full speed.',
+      'AI models use memory while you code. Seconds after you close OpenCode, Oppi (`pi`), or DeepSeek Harness (`dsh`), our lightweight watcher clears that memory so your PC stays fast.',
   },
 ];
 
 const FAQ_ITEMS = [
   {
+    q: 'Can I install OpenCode, Oppi, and DeepSeek Harness together?',
+    a: 'Yes! You can install any single harness or all three together. The manager wires OpenCode (~/.config/opencode/opencode.json), Oppi (~/.pi/agent/models.json), and DeepSeek Harness (~/.dsh/cordis.patch.yml) to the exact same local Ollama and llama.cpp engines so models are only downloaded once.',
+  },
+  {
     q: 'Is this really free and 100% private?',
-    a: 'Yes! Once the apps and models finish downloading, everything runs directly on your computer. Your files, code, and conversations never leave your PC, and there are no monthly fees.',
+    a: 'Yes! Once the harnesses, engines, and models finish downloading, everything runs directly on your computer. Your files, code, and conversations never leave your PC, and there are no monthly fees.',
   },
   {
     q: 'Do I need to know coding or terminal commands to install it?',
-    a: 'No! Download the folder, double-click the launcher for your operating system, press 1, and press Enter for 1-Click Express Setup. It automatically detects your PC and installs everything for you.',
+    a: 'No! Download the folder, double-click the launcher for your operating system, press 1, pick your coding harness(es), and press Enter for Express Setup. It automatically detects your PC and configures everything for you.',
   },
   {
     q: 'Will it slow down my PC when I am not using AI?',
-    a: 'No. Auto-Unload clears loaded AI models out of your GPU/RAM automatically seconds after you close OpenCode.',
+    a: 'No. Auto-Unload clears loaded AI models out of your GPU/RAM automatically seconds after you close OpenCode, Oppi, or DeepSeek Harness.',
   },
   {
-    q: 'What if something breaks or OpenCode says it cannot connect?',
-    a: 'Open the manager again and press 8 (Fix Connection Issues). It automatically restarts stopped engines, repairs file permissions, and tests your AI model.',
+    q: 'What if something breaks or a harness cannot connect?',
+    a: 'Open the manager again and press 8 (Fix Connection Issues). It automatically restarts stopped engines, repairs file permissions, resyncs all harness configs, and tests your AI model.',
   },
   {
-    q: 'Can I cleanly uninstall everything later?',
-    a: 'Yes. Press 9 inside the manager to remove individual models, specific apps, or wipe the entire AI stack cleanly in one step.',
+    q: 'Can I cleanly uninstall everything or remove just one harness later?',
+    a: 'Yes. Press 9 inside the manager to remove individual harnesses, specific models, or wipe the entire AI stack cleanly in one step.',
   },
 ];
 
@@ -206,17 +256,47 @@ export default function App() {
   const [os, setOs] = useState<OsKey>(() => detectVisitorOs());
   const [gpu, setGpu] = useState<GpuKey>('nvidia');
   const [memoryGb, setMemoryGb] = useState<number>(16);
+  const [selectedHarnesses, setSelectedHarnesses] = useState<HarnessKey[]>([
+    'opencode',
+    'oppi',
+    'deepseek',
+  ]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
 
   const rec = useMemo(() => getRecommendation(gpu, memoryGb), [gpu, memoryGb]);
 
+  const toggleHarness = (id: HarnessKey) => {
+    setSelectedHarnesses((prev) => {
+      if (prev.includes(id)) {
+        return prev.length > 1 ? prev.filter((item) => item !== id) : prev;
+      }
+      return [...prev, id];
+    });
+  };
+
+  const selectAllHarnesses = () => {
+    setSelectedHarnesses(['opencode', 'oppi', 'deepseek']);
+  };
+
+  const harnessesFlag = useMemo(() => {
+    if (selectedHarnesses.length === HARNESS_OPTIONS.length) {
+      return '--harnesses all';
+    }
+    return `--harnesses ${selectedHarnesses.join(',')}`;
+  }, [selectedHarnesses]);
+
+  const activeHarnessObjects = useMemo(
+    () => HARNESS_OPTIONS.filter((h) => selectedHarnesses.includes(h.id)),
+    [selectedHarnesses]
+  );
+
   const oneLineCmd = useMemo(() => {
     if (os === 'windows') {
-      return `Invoke-WebRequest -Uri "${RAW_SCRIPT_URL}" -OutFile "ai_stack_manager.py"; python .\\ai_stack_manager.py --express`;
+      return `Invoke-WebRequest -Uri "${RAW_SCRIPT_URL}" -OutFile "ai_stack_manager.py"; python .\\ai_stack_manager.py --express ${harnessesFlag}`;
     }
-    return `curl -fsSL ${RAW_SCRIPT_URL} -o ai_stack_manager.py && python3 ai_stack_manager.py --express`;
-  }, [os]);
+    return `curl -fsSL ${RAW_SCRIPT_URL} -o ai_stack_manager.py && python3 ai_stack_manager.py --express ${harnessesFlag}`;
+  }, [os, harnessesFlag]);
 
   const launcherInfo = useMemo(() => {
     if (os === 'windows') {
@@ -260,22 +340,28 @@ export default function App() {
         <header className="rounded-3xl border border-zinc-800 bg-gradient-to-b from-zinc-900 to-zinc-950 p-6 sm:p-10">
           <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
             <Sparkles className="h-3.5 w-3.5" />
-            100% Free • Runs Privately on Any PC • Windows, macOS & Linux
+            100% Free • Runs Privately on Any PC • Windows, macOS &amp; Linux
           </div>
           <h1 className="mt-4 text-3xl font-bold tracking-tight text-white sm:text-5xl">
             Local AI Coding Stack Manager
           </h1>
           <p className="mt-3 max-w-2xl text-base text-zinc-300 sm:text-lg">
-            Install your own private AI coding assistant (OpenCode + Ollama &amp; llama.cpp) in minutes — no technical setup needed. Automatically detects your graphics card, memory, and OS to pick the best settings for your computer.
+            Install and wire your own private AI coding stack — choose{' '}
+            <span className="font-semibold text-white">OpenCode</span>,{' '}
+            <span className="font-semibold text-white">Oppi</span>, and/or{' '}
+            <span className="font-semibold text-white">DeepSeek Harness</span> on top of shared{' '}
+            Ollama &amp; llama.cpp engines. Automatically detects your GPU, memory, and OS to tune
+            everything safely for your computer.
           </p>
 
           <div className="mt-6 grid gap-3 sm:grid-cols-3">
             <div className="flex items-start gap-3 rounded-2xl border border-zinc-800/80 bg-zinc-900/60 p-4">
               <Zap className="mt-0.5 h-5 w-5 shrink-0 text-emerald-400" />
               <div>
-                <div className="text-sm font-semibold text-white">1-Click Express Setup</div>
+                <div className="text-sm font-semibold text-white">3 Harnesses, 1 Shared Store</div>
                 <p className="mt-0.5 text-xs text-zinc-400">
-                  Press Enter once — automatically configures engines, apps, and starter models.
+                  Run OpenCode, Oppi (Pi), and DeepSeek Harness (dsh) individually or all together
+                  with zero duplicate model downloads.
                 </p>
               </div>
             </div>
@@ -293,12 +379,88 @@ export default function App() {
               <div>
                 <div className="text-sm font-semibold text-white">Auto Memory Cleanup</div>
                 <p className="mt-0.5 text-xs text-zinc-400">
-                  Frees your GPU &amp; RAM seconds after closing OpenCode so your PC stays fast.
+                  Frees your GPU &amp; RAM seconds after closing OpenCode, Oppi, or dsh so your PC
+                  stays fast.
                 </p>
               </div>
             </div>
           </div>
         </header>
+
+        {/* Coding Harness Picker */}
+        <section className="mt-8 rounded-3xl border border-zinc-800 bg-zinc-900/50 p-6 sm:p-8">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <div className="flex items-center gap-2">
+                <Layers className="h-5 w-5 text-emerald-400" />
+                <h2 className="text-xl font-bold text-white">Choose Your Coding Harness(es)</h2>
+              </div>
+              <p className="mt-1 text-sm text-zinc-400">
+                Toggle one, two, or all three together — they all share your local Ollama &amp;
+                llama.cpp models automatically.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={selectAllHarnesses}
+              className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                selectedHarnesses.length === HARNESS_OPTIONS.length
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-emerald-500/50 hover:text-white'
+              }`}
+            >
+              {selectedHarnesses.length === HARNESS_OPTIONS.length
+                ? 'All 3 Selected'
+                : 'Select All 3 Together'}
+            </button>
+          </div>
+
+          <div className="mt-5 grid gap-3 md:grid-cols-3">
+            {HARNESS_OPTIONS.map((harness) => {
+              const active = selectedHarnesses.includes(harness.id);
+              return (
+                <button
+                  key={harness.id}
+                  type="button"
+                  onClick={() => toggleHarness(harness.id)}
+                  aria-pressed={active}
+                  className={`flex flex-col justify-between rounded-2xl border p-4 text-left transition ${
+                    active
+                      ? 'border-emerald-500/60 bg-emerald-950/25 shadow-sm shadow-emerald-950/40'
+                      : 'border-zinc-800 bg-zinc-950/70 hover:border-zinc-700 hover:bg-zinc-900/80'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-white">{harness.name}</span>
+                      <span
+                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border text-xs ${
+                          active
+                            ? 'border-emerald-400 bg-emerald-500 text-zinc-950'
+                            : 'border-zinc-700 bg-zinc-900 text-transparent'
+                        }`}
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] font-medium text-emerald-300/90">
+                      {harness.badge}
+                    </div>
+                    <p className="mt-2 text-xs leading-relaxed text-zinc-400">{harness.tagline}</p>
+                  </div>
+                  <div className="mt-3 space-y-1 border-t border-zinc-800/80 pt-2.5 font-mono text-[11px] text-zinc-400">
+                    <div>
+                      Run: <span className="text-zinc-200">{harness.launchCmd}</span>
+                    </div>
+                    <div className="truncate" title={harness.configPath}>
+                      Cfg: <span className="text-zinc-300">{harness.configPath}</span>
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
 
         {/* Quick Start */}
         <section className="mt-8 rounded-3xl border border-zinc-800 bg-zinc-900/50 p-6 sm:p-8">
@@ -306,7 +468,8 @@ export default function App() {
             <div>
               <h2 className="text-xl font-bold text-white">Get Started in 3 Easy Steps</h2>
               <p className="mt-1 text-sm text-zinc-400">
-                Choose your operating system below — we&apos;ll show the simplest way to run it.
+                Choose your operating system below — your 1-line command includes your selected
+                harness(es) automatically.
               </p>
             </div>
             <div className="inline-flex rounded-xl border border-zinc-800 bg-zinc-950 p-1">
@@ -363,9 +526,13 @@ export default function App() {
                 <li>
                   <span className="font-semibold text-white">3.</span> Press{' '}
                   <code className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-white">1</code>{' '}
-                  then{' '}
-                  <code className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-white">Enter</code>{' '}
-                  for 1-Click Express Setup.
+                  for Express Setup, then choose{' '}
+                  <code className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-white">
+                    OpenCode / Oppi / DeepSeek
+                  </code>{' '}
+                  (or press{' '}
+                  <code className="rounded bg-zinc-800 px-1.5 py-0.5 text-xs text-white">4</code>{' '}
+                  for all 3).
                 </li>
               </ol>
               <p className="mt-3 text-xs text-zinc-400">{launcherInfo.note}</p>
@@ -401,8 +568,8 @@ export default function App() {
               </pre>
               <p className="mt-3 text-xs text-zinc-400">
                 {os === 'windows'
-                  ? 'Paste into PowerShell. Downloads the single script and starts Express Setup right away.'
-                  : 'Paste into your Terminal. Downloads the single script and starts Express Setup right away.'}
+                  ? 'Paste into PowerShell. Downloads the single script and installs your selected harness(es) right away.'
+                  : 'Paste into your Terminal. Downloads the single script and installs your selected harness(es) right away.'}
               </p>
             </div>
           </div>
@@ -415,7 +582,8 @@ export default function App() {
             <h2 className="text-xl font-bold text-white">Preview What Will Run on Your PC</h2>
           </div>
           <p className="mt-1 text-sm text-zinc-400">
-            Pick a preset closest to your computer (or customize below) to see what the auto-installer will choose for you.
+            Pick a preset closest to your computer (or customize below) to see what the
+            auto-installer will choose for you.
           </p>
 
           <div className="mt-4 flex flex-wrap gap-2">
@@ -435,7 +603,9 @@ export default function App() {
           <div className="mt-6 grid gap-6 md:grid-cols-2">
             <div className="space-y-4 rounded-2xl border border-zinc-800 bg-zinc-950/70 p-5">
               <div>
-                <label className="block text-xs font-medium text-zinc-400">Graphics Card / Chip</label>
+                <label className="block text-xs font-medium text-zinc-400">
+                  Graphics Card / Chip
+                </label>
                 <select
                   value={gpu}
                   onChange={(e) => setGpu(e.target.value as GpuKey)}
@@ -444,7 +614,9 @@ export default function App() {
                   <option value="nvidia">NVIDIA GeForce / RTX (Dedicated VRAM)</option>
                   <option value="amd_dgpu">AMD Radeon RX / Pro (Dedicated VRAM)</option>
                   <option value="amd_apu">AMD Ryzen APU (Unified System RAM)</option>
-                  <option value="apple_silicon">Apple Silicon M1 / M2 / M3 / M4 (Unified RAM)</option>
+                  <option value="apple_silicon">
+                    Apple Silicon M1 / M2 / M3 / M4 (Unified RAM)
+                  </option>
                   <option value="intel_arc">Intel Arc GPU</option>
                   <option value="cpu">No Dedicated GPU (CPU-Only / Everyday Laptop)</option>
                 </select>
@@ -489,6 +661,12 @@ export default function App() {
               </div>
               <p className="mt-2 text-sm text-zinc-200">{rec.summary}</p>
               <dl className="mt-4 space-y-2 text-xs">
+                <div className="flex justify-between gap-2 border-b border-zinc-800/70 pb-1.5">
+                  <dt className="text-zinc-400">Coding Harness(es)</dt>
+                  <dd className="text-right font-medium text-white">
+                    {activeHarnessObjects.map((h) => h.name).join(' + ')}
+                  </dd>
+                </div>
                 <div className="flex justify-between gap-2 border-b border-zinc-800/70 pb-1.5">
                   <dt className="text-zinc-400">Hardware Acceleration</dt>
                   <dd className="font-medium text-white">{rec.accel}</dd>

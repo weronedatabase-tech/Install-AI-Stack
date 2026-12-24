@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """
 Cross-Platform AI Coding Stack Manager
-Stack: OpenCode (v2 CLI / Desktop GUI) + Ollama and/or llama.cpp (llama-server)
+Stack: OpenCode (v2 CLI / Desktop GUI), Oppi (Pi + Hugging Face Oppi), & DeepSeek Harness (dsh)
+       + Ollama and/or llama.cpp (llama-server)
 Features:
+  - Choose one or multiple AI coding harnesses: OpenCode, Oppi (Pi + HF Oppi), and/or DeepSeek Harness (dsh)
   - Hardware-adaptive setup for any machine (8 GiB to 128+ GiB RAM; NVIDIA CUDA, AMD ROCm/Vulkan APU & dGPU, Apple Silicon Metal, Intel GPU, or CPU-only; x64 & ARM64)
   - Choose Ollama, llama.cpp, or Both (zero-duplication shared GGUF storage)
-  - Cleanly switch between Ollama, llama.cpp, or Both (stops old engine, syncs models & OpenCode)
+  - Cleanly switch between Ollama, llama.cpp, or Both (stops old engine, syncs models & all installed harnesses)
   - Update existing components in-place (never installs duplicate copies)
   - Detect & clean up duplicate binaries, duplicate model stores, and duplicate GGUFs
   - Live Hugging Face / Ollama model discovery + Linux AMD dynamic TTM memory unlock (with safe 4 GiB TTM page_pool_size cap & live pool drain)
-  - Built-in OpenCode / llama-server connection diagnostics, safe-mode recovery, GGUF header validation & live inference smoke test
-  - Automatic model unloading from GPU/RAM when OpenCode exits (keeps engines listening with ~0 VRAM/RAM used) + manual unload anytime
-  - Full or selective AI stack uninstaller (engines, OpenCode CLI/GUI, configs, downloaded models & optional AMD TTM revert)
+  - Built-in harness / llama-server connection diagnostics, safe-mode recovery, GGUF header validation & live inference smoke test
+  - Automatic model unloading from GPU/RAM when OpenCode, Oppi, or DeepSeek Harness exits (keeps engines listening with ~0 VRAM/RAM used) + manual unload anytime
+  - Full or selective AI stack uninstaller (engines, harnesses, configs, downloaded models & optional AMD TTM revert)
 Supports: Linux (Arch/CachyOS, Debian/Ubuntu, Fedora/RHEL, openSUSE, generic), macOS, Windows
 Requires: Python 3.8+ (standard library only)
 """
@@ -40,13 +42,22 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
-APP_VERSION = "3.5"
-USER_AGENT = f"OpenCode-Stack-Manager/{APP_VERSION}"
+APP_VERSION = "3.6"
+USER_AGENT = f"AI-Stack-Manager/{APP_VERSION}"
 LLAMA_PORT = 8080
 LLAMA_HOST = "127.0.0.1"
 OLLAMA_PORT = 11434
 OLLAMA_HOST = "127.0.0.1"
 OPENCODE_CONFIG_DIR = Path.home() / ".config" / "opencode"
+PI_CONFIG_DIR = Path.home() / ".pi" / "agent"
+OPPI_PACKAGE_SOURCE = "git:github.com/huggingface/oppi"
+DSH_CONFIG_DIR = Path(os.environ["DSH_HOME"]).expanduser() if os.environ.get("DSH_HOME") else (Path.home() / ".dsh")
+VALID_HARNESSES = ("opencode", "oppi", "deepseek_harness")
+HARNESS_LABELS = {
+    "opencode": "OpenCode (CLI / Desktop GUI)",
+    "oppi": "Oppi (Pi + Hugging Face Oppi)",
+    "deepseek_harness": "DeepSeek Harness (dsh CLI / Web UI)",
+}
 STATE_FILE = OPENCODE_CONFIG_DIR / ".stack_manager.json"
 LLAMA_LOG_FILE = OPENCODE_CONFIG_DIR / "llama-server.log"
 REAPER_SCRIPT_FILE = OPENCODE_CONFIG_DIR / "unload-on-exit.py"
@@ -193,36 +204,77 @@ def format_friendly_error(exc: Exception) -> str:
     return str(exc)
 
 
+def normalize_harnesses(raw) -> List[str]:
+    """Normalizes a harness list/string into a deduplicated ordered list of valid harness keys."""
+    if isinstance(raw, str):
+        tokens = [t.strip().lower() for t in re.split(r"[,\s]+", raw) if t.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        tokens = [str(t).strip().lower() for t in raw if str(t).strip()]
+    else:
+        tokens = []
+
+    alias_map = {
+        "opencode": "opencode",
+        "oc": "opencode",
+        "oppi": "oppi",
+        "pi": "oppi",
+        "deepseek": "deepseek_harness",
+        "deepseek-harness": "deepseek_harness",
+        "deepseek_harness": "deepseek_harness",
+        "dsh": "deepseek_harness",
+    }
+    if "all" in tokens:
+        return list(VALID_HARNESSES)
+
+    out: List[str] = []
+    for tok in tokens:
+        mapped = alias_map.get(tok)
+        if mapped and mapped not in out:
+            out.append(mapped)
+    return out or ["opencode"]
+
+
 def print_getting_started_guide(
     sys_info: Dict[str, str],
     ui: str,
     default_provider: str,
     default_model: str = "",
+    harnesses: Optional[List[str]] = None,
 ) -> None:
     """Prints a friendly, jargon-free 'What To Do Next' card after setup completes."""
     os_name = sys_info["os"]
+    selected = normalize_harnesses(harnesses or ["opencode"])
     print("\n" + "=" * 80)
-    print(f"  {ui_green('All Set! Your Private Local AI Assistant Is Ready')}")
+    print(f"  {ui_green('All Set! Your Private Local AI Coding Stack Is Ready')}")
     print("=" * 80)
-    print("  How to start using it right now:")
-    if ui in ("gui", "both"):
-        if os_name == "windows":
-            print("    • Open the Desktop App : Open your Start Menu and search for 'OpenCode'")
-        elif os_name == "darwin":
-            print("    • Open the Desktop App : Open Applications -> OpenCode (or press Cmd+Space -> OpenCode)")
-        else:
-            print("    • Open the Desktop App : Open your app launcher and search for 'OpenCode Desktop'")
-    if ui in ("cli", "both"):
-        print("    • Or use the Terminal  : Open a new terminal window in any folder and type:  opencode")
+    print("  How to start using your AI coding harness(es) right now:")
+    if "opencode" in selected:
+        if ui in ("gui", "both"):
+            if os_name == "windows":
+                print("    • OpenCode Desktop     : Open your Start Menu and search for 'OpenCode'")
+            elif os_name == "darwin":
+                print("    • OpenCode Desktop     : Open Applications -> OpenCode (or press Cmd+Space -> OpenCode)")
+            else:
+                print("    • OpenCode Desktop     : Open your app launcher and search for 'OpenCode Desktop'")
+        if ui in ("cli", "both"):
+            print("    • OpenCode Terminal    : Open any project folder and type:  opencode  (use /models to switch)")
+    if "oppi" in selected:
+        print("    • Oppi (Pi + HF Oppi)  : Open any project folder and type:  pi")
+        print("                             (or run with explicit plugin: pi -e git:github.com/huggingface/oppi)")
+        print("                             Inside Pi/Oppi, press Ctrl+L or type /model to switch local models.")
+    if "deepseek_harness" in selected:
+        print("    • DeepSeek Harness     : Launch Web UI via:  dsh web  (opens http://127.0.0.1:3080)")
+        if default_provider == "ollama" and default_model:
+            print(f"                             Or launch via Ollama:  ollama launch dsh --model {default_model}")
+        print("                             Headless CLI task:     dsh --profile headless \"<your task>\"")
     if default_model:
         print(f"    • Active AI Model      : {default_model} (via {default_provider})")
-    print("    • Switch AI Models     : Inside OpenCode, type  /models  anytime to switch models")
     print("\n  Good to know:")
     print("    • 100% Private & Free  : Your code and chats stay on your PC — no monthly fees.")
-    print("    • Automatic Cleanup    : Memory is freed automatically a few seconds after you close OpenCode.")
+    print("    • Automatic Cleanup    : Memory is freed automatically seconds after closing OpenCode, Oppi, or dsh.")
     print("    • Need help later?     : Re-run this manager and press '8' (Auto-Fix) or 'h' (Beginner's Guide).")
     if os_name == "windows":
-        print("    • Windows Tip          : Open a NEW terminal window if 'opencode' isn't recognized yet.")
+        print("    • Windows Tip          : Open a NEW terminal window if 'opencode', 'pi', or 'dsh' isn't recognized yet.")
     print("=" * 80)
 
 
@@ -234,13 +286,16 @@ def menu_beginners_guide(sys_info: Dict[str, str], ram_gb: float, hw_profile: Di
     print("=" * 80)
     print(f"  Your PC Rating : {ui_cyan(tier)} — {desc}")
     print("\n  What are the pieces of this AI setup?")
-    print("    1. OpenCode (The App You Use)")
-    print("       Your private AI coding assistant (like ChatGPT or Copilot), available as")
-    print("       both a visual Desktop App and a fast terminal app (`opencode`).")
+    print("    1. Coding Harnesses (The AI Apps You Use — install 1, 2, or all 3!)")
+    print("       • OpenCode         : Private AI coding assistant with both a visual Desktop App")
+    print("                            and a fast terminal TUI (`opencode`).")
+    print("       • Oppi (Pi + HF)   : Hugging Face's optimized agent harness plugin built on the")
+    print("                            Pi coding CLI (`pi`), tuned for multi-file edits & shell workflows.")
+    print("       • DeepSeek Harness : DeepSeek's modular Cordis-based agent harness (`dsh`) with")
+    print("                            a local Web UI (`dsh web`), plugins, MCP tools & headless mode.")
     print("    2. Ollama & llama.cpp (The Behind-the-Scenes AI Engines)")
     print("       These run AI models directly on your graphics card (GPU) or processor (CPU).")
-    print("       This manager installs them, keeps them updated, and shares model files so")
-    print("       your hard drive space is never wasted on duplicates.")
+    print("       All selected harnesses share the same local engines and model files with zero duplicates.")
     print("    3. AI Models (The AI 'Brains')")
     print("       Files you download once (e.g., 3B = compact & fast, 12B–14B = balanced,")
     print("       30B+ = very smart for PCs with lots of memory). Bigger models need more RAM/VRAM.")
@@ -248,10 +303,10 @@ def menu_beginners_guide(sys_info: Dict[str, str], ram_gb: float, hw_profile: Di
     print("       How much code and chat history the AI can read at once. This tool picks a")
     print("       safe size automatically so your PC won't freeze or run out of memory.")
     print("    5. Auto-Unload (Automatic Memory Cleanup)")
-    print("       AI models use GPU/RAM while you're chatting. When you close OpenCode, our")
-    print("       background helper automatically clears that memory so your PC stays fast.")
+    print("       AI models use GPU/RAM while you're coding. When you close OpenCode, Oppi (pi),")
+    print("       or DeepSeek Harness (dsh), our helper automatically clears that memory.")
     print("\n  Quick Tips:")
-    print("    • First time here?     -> Pick Option 1 -> Express Setup (just press Enter!).")
+    print("    • First time here?     -> Pick Option 1 -> Express Setup (choose your harness & press Enter!).")
     print("    • Want more AI models? -> Pick Option 3 to browse & download free models.")
     print("    • Something not working? -> Pick Option 8 for automatic diagnosis & repair.")
     print("    • Want to remove everything cleanly? -> Pick Option 9.")
@@ -267,6 +322,7 @@ def load_state(default_ctx: int = 32768, default_kv: str = "q8_0") -> Dict:
     defaults = {
         "backend": "both",
         "default_provider": "ollama",
+        "harnesses": ["opencode"],
         "ui": "both",
         "ctx_size": default_ctx,
         "kv_type": default_kv,
@@ -281,6 +337,7 @@ def load_state(default_ctx: int = 32768, default_kv: str = "q8_0") -> Dict:
                 defaults.update(loaded)
         except Exception:
             pass
+    defaults["harnesses"] = normalize_harnesses(defaults.get("harnesses", ["opencode"]))
     return defaults
 
 
@@ -1147,10 +1204,12 @@ def classify_install_source(path: Path, pkg_name: str, sys_info: Dict[str, str])
                 return "rpm"
         if "/home/" in s and "/.opencode/" in s:
             return "curl-opencode"
-        if "/.local/" in s:
-            return "local-user"
+        if "/.pi/" in s:
+            return "pi-installer"
         if "node_modules" in s or "/npm" in s:
             return "npm"
+        if "/.local/" in s:
+            return "local-user"
         if str(path).startswith("/usr/local/"):
             return "manual-or-curl (/usr/local)"
     elif os_name == "darwin":
@@ -1158,6 +1217,10 @@ def classify_install_source(path: Path, pkg_name: str, sys_info: Dict[str, str])
             return "brew"
         if "/.opencode/" in s:
             return "curl-opencode"
+        if "/.pi/" in s:
+            return "pi-installer"
+        if "node_modules" in s or "/npm" in s:
+            return "npm"
         if "/applications/" in s:
             return "app-bundle"
     elif os_name == "windows":
@@ -1165,6 +1228,8 @@ def classify_install_source(path: Path, pkg_name: str, sys_info: Dict[str, str])
             return "npm"
         if "scoop" in s:
             return "scoop"
+        if "\\.pi\\" in s:
+            return "pi-installer"
         if "program files" in s or "programs\\ollama" in s:
             return "winget-or-installer"
         if "appdata\\local" in s:
@@ -1281,9 +1346,55 @@ def detect_component_installs(sys_info: Dict[str, str]) -> Dict[str, List[Dict]]
     llama_paths = find_all_executables(["llama-server"], llama_extras)
     llama_list = [{"path": p, "source": classify_install_source(p, "llama-cpp", sys_info)} for p in llama_paths]
 
+    # 5. Oppi (Pi coding agent CLI + Hugging Face Oppi extension)
+    ap_env = os.environ.get("APPDATA", "")
+    ap = Path(ap_env) if ap_env else None
+    pi_extras: List[Path] = [
+        Path.home() / ".pi" / "bin" / ("pi.exe" if os_name == "windows" else "pi"),
+    ]
+    if os_name == "linux":
+        pi_extras += [
+            Path.home() / ".local" / "bin" / "pi",
+            Path("/usr/local/bin/pi"),
+            Path.home() / ".npm-global" / "bin" / "pi",
+        ]
+    elif os_name == "darwin":
+        pi_extras += [
+            Path("/opt/homebrew/bin/pi"),
+            Path("/usr/local/bin/pi"),
+            Path.home() / ".local" / "bin" / "pi",
+        ]
+    elif os_name == "windows" and ap:
+        pi_extras += [ap / "npm" / "pi.cmd", ap / "npm" / "pi.exe"]
+    pi_names = ["pi.cmd", "pi.exe", "pi"] if os_name == "windows" else ["pi"]
+    pi_paths = find_all_executables(pi_names, pi_extras)
+    oppi_list = [{"path": p, "source": classify_install_source(p, "pi", sys_info)} for p in pi_paths]
+
+    # 6. DeepSeek Harness (dsh CLI / Web UI)
+    dsh_extras: List[Path] = []
+    if os_name == "linux":
+        dsh_extras += [
+            Path.home() / ".local" / "bin" / "dsh",
+            Path("/usr/local/bin/dsh"),
+            Path.home() / ".npm-global" / "bin" / "dsh",
+        ]
+    elif os_name == "darwin":
+        dsh_extras += [
+            Path("/opt/homebrew/bin/dsh"),
+            Path("/usr/local/bin/dsh"),
+            Path.home() / ".local" / "bin" / "dsh",
+        ]
+    elif os_name == "windows" and ap:
+        dsh_extras += [ap / "npm" / "dsh.cmd", ap / "npm" / "dsh.exe"]
+    dsh_names = ["dsh.cmd", "dsh.exe", "dsh"] if os_name == "windows" else ["dsh"]
+    dsh_paths = find_all_executables(dsh_names, dsh_extras)
+    dsh_list = [{"path": p, "source": classify_install_source(p, "dsh", sys_info)} for p in dsh_paths]
+
     return {
         "opencode_cli": cli_list,
         "opencode_desktop": gui_list,
+        "oppi": oppi_list,
+        "deepseek_harness": dsh_list,
         "ollama": ollama_list,
         "llamacpp": llama_list,
     }
@@ -1395,7 +1506,20 @@ def remove_component_installation(comp_name: str, item: Dict, sys_info: Dict[str
                 return True
 
         if src == "npm":
-            run_cmd(["npm", "uninstall", "-g", "@opencode/cli", "opencode-ai"], check=False)
+            if comp_name == "oppi":
+                run_cmd(["npm", "uninstall", "-g", "@mariozechner/pi-coding-agent", "@earendil-works/pi-coding-agent"], check=False)
+            elif comp_name == "deepseek_harness":
+                run_cmd(["npm", "uninstall", "-g", "@deepseek-ai/dsh"], check=False)
+            else:
+                run_cmd(["npm", "uninstall", "-g", "@opencode/cli", "opencode-ai"], check=False)
+            return True
+
+        if src == "pi-installer":
+            if p.exists() or p.is_symlink():
+                _safe_remove_path(p)
+            pi_bin_dir = Path.home() / ".pi" / "bin"
+            if pi_bin_dir.exists():
+                _safe_remove_path(pi_bin_dir)
             return True
 
         if src == "brew":
@@ -2452,7 +2576,7 @@ def diagnose_and_repair_connection(
     safe_ctx = min(ctx_size, 32768) if ctx_size > 32768 else max(4096, ctx_size // 2)
 
     print("\n" + "=" * 78)
-    print("  OpenCode & Engine Connection Diagnostics / Auto-Repair")
+    print("  AI Harnesses & Engine Connection Diagnostics / Auto-Repair")
     print("=" * 78)
 
     cfg_path = OPENCODE_CONFIG_DIR / "opencode.json"
@@ -2477,8 +2601,16 @@ def diagnose_and_repair_connection(
                         print(f"    Provider '{pid:<10}': {url}")
         except Exception as e:
             print(f"  [WARNING] Could not parse {cfg_path}: {e}")
-    else:
+    elif installs.get("opencode_cli") or installs.get("opencode_desktop"):
         print(f"  [WARNING] {cfg_path} does not exist yet.")
+
+    pi_models_path = PI_CONFIG_DIR / "models.json"
+    if installs.get("oppi") or pi_models_path.exists():
+        print(f"  Oppi (Pi) config: {pi_models_path if pi_models_path.exists() else 'Not synced yet'} | Plugin: {'Configured' if is_oppi_extension_configured() else 'Not registered'}")
+
+    dsh_patch_path = DSH_CONFIG_DIR / "cordis.patch.yml"
+    if installs.get("deepseek_harness") or dsh_patch_path.exists():
+        print(f"  DeepSeek (dsh)  : {dsh_patch_path if dsh_patch_path.exists() else 'Not synced yet'}")
 
     ol_up = ollama_api_up()
     lc_up = llama_server_up()
@@ -2495,13 +2627,13 @@ def diagnose_and_repair_connection(
     sync_res: Dict[str, List[str]] = {"linked": [], "skipped_incompatible": [], "removed_incompatible": []}
     if needs_llama:
         if not installs["llamacpp"]:
-            print("\n  [ISSUE] OpenCode is configured for llama.cpp, but llama-server is not installed.")
+            print("\n  [ISSUE] Configured for llama.cpp, but llama-server is not installed.")
             if ol_up:
-                if prompt_yes_no("  Switch OpenCode to Ollama instead?", default=True):
+                if prompt_yes_no("  Switch harnesses to Ollama instead?", default=True):
                     state["backend"] = "ollama"
                     state["default_provider"] = "ollama"
                     save_state(state)
-                    sync_opencode_v2_config(backend="ollama", ctx_limit=ctx_size, local_only=local_only, default_provider="ollama")
+                    sync_all_harness_configs(sys_info, state, backend="ollama", ctx_limit=ctx_size, local_only=local_only, default_provider="ollama", fallback_model=hw_rec["default_fallback_model"])
             return
 
         if not lc_up:
@@ -2561,11 +2693,14 @@ def diagnose_and_repair_connection(
     elif target_default_provider == "ollama" and eff_backend == "llamacpp" and ol_up:
         eff_backend = "both"
 
-    active_provider, active_model = sync_opencode_v2_config(
+    active_provider, active_model = sync_all_harness_configs(
+        sys_info,
+        state,
         backend=eff_backend,
         ctx_limit=ctx_size,
         local_only=local_only,
         default_provider=target_default_provider,
+        fallback_model=hw_rec["default_fallback_model"],
     )
 
     if active_provider == "ollama" and ol_up:
@@ -2644,7 +2779,9 @@ def diagnose_and_repair_connection(
                             safe_mode=True,
                             hw_profile=hw,
                         ):
-                            sync_opencode_v2_config(
+                            sync_all_harness_configs(
+                                sys_info,
+                                state,
                                 backend=eff_backend,
                                 ctx_limit=safe_ctx,
                                 local_only=local_only,
@@ -2660,7 +2797,9 @@ def diagnose_and_repair_connection(
                             eff_backend = "both"
                             state["backend"] = "both"
                         save_state(state)
-                        sync_opencode_v2_config(
+                        sync_all_harness_configs(
+                            sys_info,
+                            state,
                             backend=eff_backend,
                             ctx_limit=ctx_size,
                             local_only=local_only,
@@ -2707,7 +2846,9 @@ def diagnose_and_repair_connection(
                                 gpu_vendor=gpu_vendor,
                                 hw_profile=hw,
                             )
-                            sync_opencode_v2_config(
+                            sync_all_harness_configs(
+                                sys_info,
+                                state,
                                 backend=eff_backend,
                                 ctx_limit=ctx_size,
                                 local_only=local_only,
@@ -2716,12 +2857,12 @@ def diagnose_and_repair_connection(
                             )
     elif needs_llama and not lc_up:
         print("\n  [STILL DOWN] llama-server failed to stay up on :8080.")
-        if installs["ollama"] and prompt_yes_no("  Switch OpenCode to Ollama so you can use your models right away?", default=True):
+        if installs["ollama"] and prompt_yes_no("  Switch harnesses to Ollama so you can use your models right away?", default=True):
             ensure_ollama_running(sys_info)
             state["backend"] = "ollama"
             state["default_provider"] = "ollama"
             save_state(state)
-            sync_opencode_v2_config(backend="ollama", ctx_limit=ctx_size, local_only=local_only, default_provider="ollama")
+            sync_all_harness_configs(sys_info, state, backend="ollama", ctx_limit=ctx_size, local_only=local_only, default_provider="ollama", fallback_model=hw_rec["default_fallback_model"])
 
     # Check auto-unload exit watcher & Ollama idle keep-alive so memory doesn't stay stuck after exiting OpenCode
     if state.get("auto_unload_on_exit", True) and not opencode_reaper_running(sys_info):
@@ -2749,7 +2890,7 @@ def diagnose_and_repair_connection(
         if prompt_yes_no("  Unload loaded model(s) from GPU/RAM now (keeps engines running)?", default=True):
             unload_all_loaded_models(sys_info, gpu_vendor, installs, state, hw_profile=hw)
 
-    print("\n  Tip: If an OpenCode terminal tab was already open, restart `opencode` (or run `/models`) to pick up changes.")
+    print("\n  Tip: Restart any open `opencode`, `pi` (Oppi), or `dsh` sessions (or run `/models` / `/model`) to pick up changes.")
 
 
 def stop_llama_server(sys_info: Dict[str, str]) -> None:
@@ -3049,7 +3190,7 @@ def _log(msg: str) -> None:
 
 
 def _is_interactive_opencode_argv(argv: List[str], comm: str = "") -> bool:
-    """Returns True for interactive OpenCode CLI/Desktop processes, excluding serve daemons & this watcher."""
+    """Returns True for interactive OpenCode, Oppi (Pi), or DeepSeek Harness (dsh) processes, excluding daemons & this watcher."""
     if not argv and not comm:
         return False
     joined_low = " ".join(argv).lower()
@@ -3067,6 +3208,8 @@ def _is_interactive_opencode_argv(argv: List[str], comm: str = "") -> bool:
     exe_base = os.path.basename(exe_raw.replace("\\\\", "/")).lower()
     comm_low = comm.lower().strip()
     args_rest = [a.lower() for a in argv[1:]]
+    if any(tok in ("--version", "-v", "--help", "-h") for tok in args_rest):
+        return False
 
     # Ignore persistent headless OpenCode background daemons (e.g. `opencode serve --service`)
     def _is_headless_daemon(rest: List[str]) -> bool:
@@ -3097,13 +3240,19 @@ def _is_interactive_opencode_argv(argv: List[str], comm: str = "") -> bool:
     if exe_base in direct_names or comm_low in direct_names:
         return not _is_headless_daemon(args_rest)
 
+    # Interactive Oppi (Pi coding agent) & DeepSeek Harness (dsh) sessions
+    if exe_base in ("pi", "pi.exe", "pi.cmd") or comm_low in ("pi", "pi.exe"):
+        return True
+    if exe_base in ("dsh", "dsh.exe", "dsh.cmd") or comm_low in ("dsh", "dsh.exe"):
+        return True
+
     if exe_base.startswith("opencode-desktop") or exe_base.startswith("opencode_"):
         return not _is_headless_daemon(args_rest)
 
     if "/opencode.app/" in exe_raw.replace("\\\\", "/").lower():
         return True
 
-    # Node / Bun / Electron / Deno wrappers launching OpenCode
+    # Node / Bun / Electron / Deno wrappers launching OpenCode, Oppi (Pi), or DeepSeek Harness (dsh)
     if exe_base in ("node", "node.exe", "bun", "bun.exe", "electron", "electron.exe", "deno", "deno.exe"):
         for idx, tok in enumerate(args_rest):
             if tok.endswith(".py"):
@@ -3117,6 +3266,14 @@ def _is_interactive_opencode_argv(argv: List[str], comm: str = "") -> bool:
                 or "/opencode-desktop" in norm_tok
             ):
                 return not _is_headless_daemon(args_rest[idx + 1 :])
+            if (
+                base_tok in ("pi", "pi.js", "pi.mjs", "dsh", "dsh.js", "dsh.mjs")
+                or "pi-coding-agent" in norm_tok
+                or "/huggingface/oppi" in norm_tok
+                or "@deepseek-ai/dsh" in norm_tok
+                or "deepseek-harness" in norm_tok
+            ):
+                return True
 
     return False
 
@@ -3671,6 +3828,236 @@ def install_or_update_opencode_desktop(sys_info: Dict[str, str], existing: List[
             app_path = app_dir / "opencode-desktop.AppImage"
             download_file_resume(asset["browser_download_url"], app_path, asset.get("size", 0))
             app_path.chmod(0o755)
+
+
+# ==============================================================================
+# Oppi (Pi + Hugging Face Oppi) & DeepSeek Harness (dsh) Install / Update
+# ==============================================================================
+
+def _ensure_node_and_npm(sys_info: Dict[str, str], reason: str = "this coding harness") -> bool:
+    """Ensures Node.js and npm are available (offers OS-native auto-install if missing)."""
+    if shutil.which("npm") and shutil.which("node"):
+        return True
+    print(f"\n  Node.js & npm are required to install/update {reason}.")
+    os_name = sys_info["os"]
+    family = sys_info["family"]
+    if not prompt_yes_no("  Attempt to install Node.js (LTS) & npm automatically now?", default=True):
+        print("  Please install Node.js from https://nodejs.org/ and re-run.")
+        return False
+    try:
+        if os_name == "linux":
+            if family == "arch":
+                run_cmd(["sudo", "pacman", "-S", "--needed", "nodejs", "npm"])
+            elif family == "debian":
+                run_cmd(["sudo", "apt-get", "update"], check=False)
+                run_cmd(["sudo", "apt-get", "install", "-y", "nodejs", "npm"])
+            elif family == "redhat":
+                pm = "dnf" if shutil.which("dnf") else "yum"
+                run_cmd(["sudo", pm, "install", "-y", "nodejs", "npm"])
+            elif family == "suse":
+                run_cmd(["sudo", "zypper", "install", "-y", "nodejs", "npm"])
+            else:
+                print("  Install Node.js from https://nodejs.org/ using your distro's package manager.")
+        elif os_name == "darwin":
+            if shutil.which("brew"):
+                run_cmd(["brew", "install", "node"])
+            else:
+                print("  Install Homebrew (https://brew.sh) or Node.js from https://nodejs.org/.")
+        elif os_name == "windows":
+            if shutil.which("winget"):
+                run_cmd(["winget", "install", "-e", "--id", "OpenJS.NodeJS.LTS", "--accept-package-agreements", "--accept-source-agreements"], check=False)
+                # Refresh PATH for current process to pick up freshly installed Node.js
+                for cand in (
+                    Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs",
+                    Path(os.environ.get("APPDATA", "")) / "npm",
+                ):
+                    if cand.exists() and str(cand) not in os.environ.get("PATH", ""):
+                        os.environ["PATH"] = f"{cand};{os.environ.get('PATH', '')}"
+            else:
+                print("  Install Node.js LTS from https://nodejs.org/ and open a new terminal.")
+    except Exception as e:
+        print(f"  Warning: Could not auto-install Node.js ({e}). Install it from https://nodejs.org/.")
+    ok = bool(shutil.which("npm") and shutil.which("node"))
+    if not ok:
+        print("  [NOTE] npm is still not in PATH. Open a new terminal after installing Node.js and re-run.")
+    return ok
+
+
+def _ensure_git(sys_info: Dict[str, str]) -> bool:
+    """Ensures git is available (required for installing the Hugging Face Oppi package)."""
+    if shutil.which("git"):
+        return True
+    os_name = sys_info["os"]
+    family = sys_info["family"]
+    print("  Git is required to fetch Hugging Face Oppi (git:github.com/huggingface/oppi).")
+    if not prompt_yes_no("  Attempt to install git automatically now?", default=True):
+        return False
+    try:
+        if os_name == "linux":
+            if family == "arch":
+                run_cmd(["sudo", "pacman", "-S", "--needed", "git"])
+            elif family == "debian":
+                run_cmd(["sudo", "apt-get", "install", "-y", "git"])
+            elif family == "redhat":
+                run_cmd(["sudo", "dnf" if shutil.which("dnf") else "yum", "install", "-y", "git"])
+            elif family == "suse":
+                run_cmd(["sudo", "zypper", "install", "-y", "git"])
+        elif os_name == "darwin":
+            if shutil.which("brew"):
+                run_cmd(["brew", "install", "git"])
+            else:
+                run_cmd(["xcode-select", "--install"], check=False)
+        elif os_name == "windows" and shutil.which("winget"):
+            run_cmd(["winget", "install", "-e", "--id", "Git.Git", "--accept-package-agreements", "--accept-source-agreements"], check=False)
+    except Exception as e:
+        print(f"  Warning: Could not auto-install git ({e}).")
+    return bool(shutil.which("git"))
+
+
+def is_oppi_extension_configured() -> bool:
+    """Returns True if Hugging Face Oppi is registered in ~/.pi/agent/settings.json."""
+    settings_path = PI_CONFIG_DIR / "settings.json"
+    if not settings_path.exists():
+        return False
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+        pkgs = data.get("packages") or []
+        for entry in pkgs:
+            if isinstance(entry, str) and "huggingface/oppi" in entry.lower():
+                return True
+            if isinstance(entry, dict) and "huggingface/oppi" in str(entry.get("source", "")).lower():
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _ensure_oppi_in_pi_settings() -> None:
+    """Ensures git:github.com/huggingface/oppi is listed in ~/.pi/agent/settings.json packages."""
+    PI_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    settings_path = PI_CONFIG_DIR / "settings.json"
+    data: Dict = {}
+    if settings_path.exists():
+        try:
+            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    pkgs = data.get("packages")
+    if not isinstance(pkgs, list):
+        pkgs = []
+    already = any(
+        (isinstance(x, str) and "huggingface/oppi" in x.lower())
+        or (isinstance(x, dict) and "huggingface/oppi" in str(x.get("source", "")).lower())
+        for x in pkgs
+    )
+    if not already:
+        pkgs.append({"source": OPPI_PACKAGE_SOURCE})
+        data["packages"] = pkgs
+        settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _find_pi_binary(sys_info: Dict[str, str]) -> Optional[str]:
+    installs = detect_component_installs(sys_info)["oppi"]
+    if installs:
+        return str(installs[0]["path"])
+    return shutil.which("pi")
+
+
+def install_or_update_oppi(sys_info: Dict[str, str], existing: List[Dict]) -> None:
+    """Installs or updates the Pi coding agent CLI and registers Hugging Face Oppi (git:github.com/huggingface/oppi)."""
+    is_update = len(existing) > 0
+    print(f"\n==> {'Updating existing' if is_update else 'Installing'} Oppi (Pi Coding Agent + Hugging Face Oppi)...")
+
+    if len(existing) > 1:
+        cleanup_duplicate_component("oppi", existing, sys_info)
+        existing = detect_component_installs(sys_info)["oppi"]
+
+    os_name = sys_info["os"]
+    src = existing[0]["source"] if existing else ""
+
+    installed_ok = False
+    if src == "npm" or os_name == "windows":
+        if _ensure_node_and_npm(sys_info, reason="Oppi (Pi coding agent)"):
+            rc = run_cmd(["npm", "install", "-g", "@mariozechner/pi-coding-agent@latest"], check=False)
+            installed_ok = (rc == 0)
+    else:
+        if shutil.which("curl") and run_shell("curl -fsSL https://pi.dev/install.sh | sh", check=False) == 0:
+            installed_ok = True
+        if not installed_ok or not _find_pi_binary(sys_info):
+            if _ensure_node_and_npm(sys_info, reason="Oppi (Pi coding agent)"):
+                rc = run_cmd(["npm", "install", "-g", "@mariozechner/pi-coding-agent@latest"], check=False)
+                installed_ok = (rc == 0)
+
+    pi_bin = _find_pi_binary(sys_info)
+    if pi_bin:
+        _ensure_git(sys_info)
+        print(f"  Registering Hugging Face Oppi extension ({OPPI_PACKAGE_SOURCE})...")
+        run_cmd([pi_bin, "install", OPPI_PACKAGE_SOURCE], check=False)
+        _ensure_oppi_in_pi_settings()
+        print("  Oppi (Pi + Hugging Face Oppi) is installed and registered in ~/.pi/agent/settings.json.")
+    else:
+        _ensure_oppi_in_pi_settings()
+        print("  [WARNING] Could not locate `pi` binary on PATH yet. Registered Oppi in ~/.pi/agent/settings.json.")
+        print("  Tip: Open a new terminal or run: npm install -g @mariozechner/pi-coding-agent")
+
+
+def _configure_dsh_local_env(sys_info: Dict[str, str]) -> None:
+    """Ensures placeholder API key env vars exist for DeepSeek Harness local OpenAI-compatible providers."""
+    DSH_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    env_file = DSH_CONFIG_DIR / ".env"
+    existing_lines: List[str] = []
+    existing_keys = set()
+    if env_file.exists():
+        for ln in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            existing_lines.append(ln)
+            if "=" in ln and not ln.lstrip().startswith("#"):
+                existing_keys.add(ln.split("=", 1)[0].strip())
+    changed = False
+    for k, v in (("OLLAMA_API_KEY", "ollama"), ("LLAMACPP_API_KEY", "no-key")):
+        if k not in existing_keys:
+            existing_lines.append(f"{k}={v}")
+            changed = True
+        if not os.environ.get(k):
+            os.environ[k] = v
+    if changed or not env_file.exists():
+        env_file.write_text("\n".join(existing_lines).strip() + "\n", encoding="utf-8")
+
+    os_name = sys_info["os"]
+    if os_name == "windows":
+        for k, v in (("OLLAMA_API_KEY", "ollama"), ("LLAMACPP_API_KEY", "no-key")):
+            run_cmd(
+                ["powershell", "-NoProfile", "-Command", f"if (-not [Environment]::GetEnvironmentVariable('{k}', 'User')) {{ [Environment]::SetEnvironmentVariable('{k}', '{v}', 'User') }}"],
+                check=False,
+            )
+    elif os_name == "darwin":
+        for k, v in (("OLLAMA_API_KEY", "ollama"), ("LLAMACPP_API_KEY", "no-key")):
+            if not run_capture(["launchctl", "getenv", k]):
+                run_cmd(["launchctl", "setenv", k, v], check=False)
+
+
+def install_or_update_deepseek_harness(sys_info: Dict[str, str], existing: List[Dict]) -> None:
+    """Installs or updates DeepSeek Harness (@deepseek-ai/dsh) globally via npm."""
+    is_update = len(existing) > 0
+    print(f"\n==> {'Updating existing' if is_update else 'Installing'} DeepSeek Harness (dsh — @deepseek-ai/dsh)...")
+
+    if len(existing) > 1:
+        cleanup_duplicate_component("deepseek_harness", existing, sys_info)
+        existing = detect_component_installs(sys_info)["deepseek_harness"]
+
+    if not _ensure_node_and_npm(sys_info, reason="DeepSeek Harness (dsh)"):
+        return
+
+    rc = run_cmd(["npm", "install", "-g", "@deepseek-ai/dsh@latest"], check=False)
+    _configure_dsh_local_env(sys_info)
+    if rc == 0:
+        print("  DeepSeek Harness (dsh) installed/updated successfully! Run `dsh web` to open the Web UI.")
+    else:
+        print("  [WARNING] `npm install -g @deepseek-ai/dsh@latest` did not complete cleanly.")
+        print("  Tip: You can also run it directly anytime without global install via: npx @deepseek-ai/dsh web")
+
+
 # ==============================================================================
 # Zero-Duplication Shared Model Store (Ollama Blobs <-> llama-models Links)
 # ==============================================================================
@@ -4059,6 +4446,8 @@ def audit_and_cleanup_duplicates(sys_info: Dict[str, str], backend: str) -> None
     for comp, label in [
         ("opencode_cli", "OpenCode CLI"),
         ("opencode_desktop", "OpenCode Desktop"),
+        ("oppi", "Oppi (Pi Agent)"),
+        ("deepseek_harness", "DeepSeek Harness (dsh)"),
         ("ollama", "Ollama"),
         ("llamacpp", "llama.cpp (llama-server)"),
     ]:
@@ -4435,6 +4824,278 @@ def sync_opencode_v2_config(
         print(f"  [WARNING] Ollama is NOT responding on http://{OLLAMA_HOST}:{OLLAMA_PORT}/v1 — OpenCode will get ECONNREFUSED until started (run Option 8).")
     if shutil.which("opencode"):
         run_cmd(["opencode", "reload"], check=False)
+    return chosen_provider, chosen_model
+
+
+def _resolve_active_provider_and_model(
+    backend: str,
+    default_provider: Optional[str],
+    ol_models: List[str],
+    lc_models: List[str],
+    fallback_model: str,
+) -> Tuple[str, str]:
+    """Determines the active (provider, model_id) consistently across all harnesses."""
+    if backend == "llamacpp":
+        chosen_provider = "llama.cpp"
+    elif backend == "ollama":
+        chosen_provider = "ollama"
+    else:
+        if default_provider in ("ollama", "llama.cpp"):
+            chosen_provider = default_provider
+        else:
+            chosen_provider = "ollama" if ol_models else ("llama.cpp" if lc_models else "ollama")
+        if chosen_provider == "ollama" and not ol_models and lc_models:
+            chosen_provider = "llama.cpp"
+        elif chosen_provider == "llama.cpp" and not lc_models and ol_models:
+            chosen_provider = "ollama"
+
+    if chosen_provider == "llama.cpp":
+        chosen_model = lc_models[0] if lc_models else "default"
+    else:
+        chosen_model = ol_models[0] if ol_models else fallback_model
+    return chosen_provider, chosen_model
+
+
+def sync_oppi_config(
+    backend: str,
+    ctx_limit: int = 32768,
+    default_provider: Optional[str] = None,
+    fallback_model: str = "qwen2.5-coder:3b",
+) -> Tuple[str, str]:
+    """Syncs ~/.pi/agent/models.json and ~/.pi/agent/settings.json for Oppi (Pi + Hugging Face Oppi)."""
+    PI_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    models_path = PI_CONFIG_DIR / "models.json"
+    settings_path = PI_CONFIG_DIR / "settings.json"
+
+    existing_models: Dict = {}
+    if models_path.exists():
+        shutil.copy2(models_path, PI_CONFIG_DIR / f"models.json.bak.{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}")
+        try:
+            loaded = json.loads(models_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_models = loaded
+        except Exception:
+            existing_models = {}
+
+    cfg = dict(existing_models)
+    cfg["$schema"] = "https://pi.dev/schemas/models.schema.json"
+    providers = cfg.get("providers")
+    if not isinstance(providers, dict):
+        providers = {}
+
+    out_limit = min(32768, max(4096, ctx_limit // 2))
+    ol_models = get_installed_ollama_models() if backend in ("ollama", "both") else []
+    lc_models = get_installed_llamacpp_models() if backend in ("llamacpp", "both") else []
+    enabled_list: List[str] = []
+
+    if backend in ("ollama", "both"):
+        ol_entries = [
+            {
+                "id": mid,
+                "name": f"{mid} (Ollama)",
+                "contextWindow": ctx_limit,
+                "maxTokens": out_limit,
+            }
+            for mid in (ol_models or [fallback_model])
+        ]
+        providers["ollama"] = {
+            "baseUrl": f"http://{OLLAMA_HOST}:{OLLAMA_PORT}/v1",
+            "api": "openai-completions",
+            "apiKey": "ollama",
+            "models": ol_entries,
+        }
+        enabled_list.append("ollama")
+    else:
+        providers.pop("ollama", None)
+
+    if backend in ("llamacpp", "both") and (lc_models or backend == "llamacpp"):
+        lc_entries = [
+            {
+                "id": mid,
+                "name": f"{mid} (llama.cpp)",
+                "contextWindow": ctx_limit,
+                "maxTokens": out_limit,
+            }
+            for mid in (lc_models or ["default"])
+        ]
+        providers["llama-cpp"] = {
+            "baseUrl": f"http://{LLAMA_HOST}:{LLAMA_PORT}/v1",
+            "api": "openai-completions",
+            "apiKey": "none",
+            "models": lc_entries,
+        }
+        enabled_list.append("llama-cpp")
+    else:
+        providers.pop("llama-cpp", None)
+
+    cfg["providers"] = providers
+    models_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    chosen_provider, chosen_model = _resolve_active_provider_and_model(
+        backend, default_provider, ol_models, lc_models, fallback_model
+    )
+    pi_provider = "llama-cpp" if chosen_provider == "llama.cpp" else "ollama"
+
+    settings: Dict = {}
+    if settings_path.exists():
+        try:
+            loaded_s = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_s, dict):
+                settings = loaded_s
+        except Exception:
+            settings = {}
+    pkgs = settings.get("packages")
+    if not isinstance(pkgs, list):
+        pkgs = []
+    if not any(
+        (isinstance(x, str) and "huggingface/oppi" in x.lower())
+        or (isinstance(x, dict) and "huggingface/oppi" in str(x.get("source", "")).lower())
+        for x in pkgs
+    ):
+        pkgs.append({"source": OPPI_PACKAGE_SOURCE})
+    settings["packages"] = pkgs
+    settings["defaultProvider"] = pi_provider
+    settings["defaultModel"] = chosen_model
+    settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+    print(f"  Updated Oppi (Pi) config : {models_path}")
+    print(f"    Active providers       : {', '.join(enabled_list)}")
+    print(f"    Default model          : {pi_provider}/{chosen_model} (plugin: {OPPI_PACKAGE_SOURCE})")
+    return chosen_provider, chosen_model
+
+
+def _yaml_quote(val: str) -> str:
+    escaped = str(val).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def sync_deepseek_harness_config(
+    sys_info: Dict[str, str],
+    backend: str,
+    ctx_limit: int = 32768,
+    default_provider: Optional[str] = None,
+    fallback_model: str = "qwen2.5-coder:3b",
+) -> Tuple[str, str]:
+    """Syncs ~/.dsh/cordis.patch.yml (llm-pi-ai local providers) and ~/.dsh/.env for DeepSeek Harness."""
+    DSH_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    _configure_dsh_local_env(sys_info)
+    patch_path = DSH_CONFIG_DIR / "cordis.patch.yml"
+
+    if patch_path.exists():
+        shutil.copy2(patch_path, DSH_CONFIG_DIR / f"cordis.patch.yml.bak.{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}")
+
+    out_limit = min(32768, max(4096, ctx_limit // 2))
+    ol_models = get_installed_ollama_models() if backend in ("ollama", "both") else []
+    lc_models = get_installed_llamacpp_models() if backend in ("llamacpp", "both") else []
+
+    lines: List[str] = [
+        "# Managed by Local AI Coding Stack Manager (ai_stack_manager.py)",
+        "# Local Ollama and/or llama.cpp providers for DeepSeek Harness (dsh)",
+        "- id: llm-pi-ai",
+        "  config:",
+        "    providers:",
+    ]
+    enabled_list: List[str] = []
+
+    if backend in ("ollama", "both"):
+        enabled_list.append("ollama-local")
+        lines += [
+            "      ollama-local:",
+            "        api: openai-completions",
+            f"        baseURL: {_yaml_quote(f'http://{OLLAMA_HOST}:{OLLAMA_PORT}/v1')}",
+            "        apiKeyEnv: OLLAMA_API_KEY",
+            "        models:",
+        ]
+        for mid in (ol_models or [fallback_model]):
+            lines += [
+                f"          - id: {_yaml_quote(mid)}",
+                f"            contextWindow: {ctx_limit}",
+                f"            maxTokens: {out_limit}",
+            ]
+
+    if backend in ("llamacpp", "both") and (lc_models or backend == "llamacpp"):
+        enabled_list.append("llama-cpp")
+        lines += [
+            "      llama-cpp:",
+            "        api: openai-completions",
+            f"        baseURL: {_yaml_quote(f'http://{LLAMA_HOST}:{LLAMA_PORT}/v1')}",
+            "        apiKeyEnv: LLAMACPP_API_KEY",
+            "        models:",
+        ]
+        for mid in (lc_models or ["default"]):
+            lines += [
+                f"          - id: {_yaml_quote(mid)}",
+                f"            contextWindow: {ctx_limit}",
+                f"            maxTokens: {out_limit}",
+            ]
+
+    patch_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    chosen_provider, chosen_model = _resolve_active_provider_and_model(
+        backend, default_provider, ol_models, lc_models, fallback_model
+    )
+    print(f"  Updated DeepSeek Harness : {patch_path}")
+    print(f"    Active providers       : {', '.join(enabled_list)}")
+    print(f"    Recommended model      : {chosen_provider}/{chosen_model}")
+    return chosen_provider, chosen_model
+
+
+def sync_all_harness_configs(
+    sys_info: Dict[str, str],
+    state: Dict,
+    backend: str,
+    ctx_limit: int = 32768,
+    local_only: bool = False,
+    default_provider: Optional[str] = None,
+    fallback_model: str = "qwen2.5-coder:3b",
+) -> Tuple[str, str]:
+    """Syncs local Ollama / llama.cpp provider configs for every selected or installed coding harness."""
+    installs = detect_component_installs(sys_info)
+    target_harnesses = list(normalize_harnesses(state.get("harnesses", ["opencode"])))
+    if (installs["opencode_cli"] or installs["opencode_desktop"]) and "opencode" not in target_harnesses:
+        target_harnesses.append("opencode")
+    if installs["oppi"] and "oppi" not in target_harnesses:
+        target_harnesses.append("oppi")
+    if installs["deepseek_harness"] and "deepseek_harness" not in target_harnesses:
+        target_harnesses.append("deepseek_harness")
+
+    chosen_provider: Optional[str] = None
+    chosen_model: Optional[str] = None
+
+    if "opencode" in target_harnesses:
+        chosen_provider, chosen_model = sync_opencode_v2_config(
+            backend=backend,
+            ctx_limit=ctx_limit,
+            local_only=local_only,
+            default_provider=default_provider,
+            fallback_model=fallback_model,
+        )
+    if "oppi" in target_harnesses:
+        p_oppi, m_oppi = sync_oppi_config(
+            backend=backend,
+            ctx_limit=ctx_limit,
+            default_provider=default_provider,
+            fallback_model=fallback_model,
+        )
+        if chosen_provider is None:
+            chosen_provider, chosen_model = p_oppi, m_oppi
+    if "deepseek_harness" in target_harnesses:
+        p_dsh, m_dsh = sync_deepseek_harness_config(
+            sys_info=sys_info,
+            backend=backend,
+            ctx_limit=ctx_limit,
+            default_provider=default_provider,
+            fallback_model=fallback_model,
+        )
+        if chosen_provider is None:
+            chosen_provider, chosen_model = p_dsh, m_dsh
+
+    if chosen_provider is None or chosen_model is None:
+        ol_models = get_installed_ollama_models() if backend in ("ollama", "both") else []
+        lc_models = get_installed_llamacpp_models() if backend in ("llamacpp", "both") else []
+        chosen_provider, chosen_model = _resolve_active_provider_and_model(
+            backend, default_provider, ol_models, lc_models, fallback_model
+        )
     return chosen_provider, chosen_model
 
 
@@ -5084,8 +5745,14 @@ def menu_hardware_tuning(
                     gpu_vendor=gpu_vendor,
                     hw_profile=hw_profile,
                 )
-            if (OPENCODE_CONFIG_DIR / "opencode.json").exists():
-                sync_opencode_v2_config(
+            if (
+                (OPENCODE_CONFIG_DIR / "opencode.json").exists()
+                or (PI_CONFIG_DIR / "models.json").exists()
+                or (DSH_CONFIG_DIR / "cordis.patch.yml").exists()
+            ):
+                sync_all_harness_configs(
+                    sys_info,
+                    state,
                     backend=backend,
                     ctx_limit=hw_rec["ctx_size"],
                     local_only=state.get("local_only", False),
@@ -5116,6 +5783,34 @@ def menu_hardware_tuning(
 # Interactive Menus
 # ==============================================================================
 
+def _prompt_select_harnesses(default_harnesses: Optional[List[str]] = None) -> List[str]:
+    """Lets the user pick one or multiple coding harnesses (OpenCode, Oppi, DeepSeek Harness)."""
+    cur = normalize_harnesses(default_harnesses or ["opencode"])
+    cur_label = ", ".join(HARNESS_LABELS[h] for h in cur)
+    print("\nChoose AI Coding Harness(es) to install & configure (pick one, comma-separated like 1,2,3, or 4 for All):")
+    print("  1) OpenCode                      — Visual Desktop App + Terminal CLI (`opencode`)")
+    print("  2) Oppi (Pi + Hugging Face Oppi) — Optimized Pi coding agent CLI (`pi` + `huggingface/oppi`)")
+    print("  3) DeepSeek Harness (dsh)        — Modular Cordis agent harness (`dsh web` + CLI / plugins / MCP)")
+    print("  4) ALL 3 together                — OpenCode + Oppi + DeepSeek Harness sharing the same local models")
+    raw = input(f"Select [1-4 or e.g. 1,2,3] (Enter to keep: {cur_label}): ").strip().lower()
+    if not raw:
+        return cur
+    if raw in ("4", "all"):
+        return list(VALID_HARNESSES)
+    num_map = {"1": "opencode", "2": "oppi", "3": "deepseek_harness"}
+    chosen: List[str] = []
+    for part in re.split(r"[,\s]+", raw):
+        if part in num_map:
+            h = num_map[part]
+            if h not in chosen:
+                chosen.append(h)
+        elif part:
+            for h in normalize_harnesses(part):
+                if h not in chosen:
+                    chosen.append(h)
+    return chosen or cur
+
+
 def menu_install_stack(
     sys_info: Dict[str, str],
     ram_gb: float,
@@ -5123,6 +5818,7 @@ def menu_install_stack(
     state: Dict,
     hw_profile: Optional[Dict] = None,
     express_mode: bool = False,
+    cli_harnesses: Optional[List[str]] = None,
 ) -> None:
     hw = hw_profile or detect_hardware_profile(sys_info, ram_gb, gpu_vendor)
     rec = recommend_hardware_defaults(ram_gb, gpu_vendor, hw)
@@ -5143,7 +5839,7 @@ def menu_install_stack(
     if not express_mode:
         print("\n  How would you like to set up?")
         print(f"    1) {ui_green('Express Setup [Recommended for Beginners]')} — 1-click automatic setup for your PC")
-        print("    2) Custom / Advanced Setup                  — Choose engines, context size & options manually")
+        print("    2) Custom / Advanced Setup                  — Choose harnesses, engines, context size & options manually")
         print("    0) Back")
         mode_ch = input("  Choose [1/2/0] (default 1): ").strip() or "1"
         if mode_ch == "0":
@@ -5151,9 +5847,10 @@ def menu_install_stack(
         express_mode = (mode_ch == "1")
 
     if express_mode:
+        harnesses = normalize_harnesses(cli_harnesses) if cli_harnesses else _prompt_select_harnesses(state.get("harnesses", ["opencode"]))
         backend = "both"
         default_provider = "ollama"
-        ui = "both"
+        ui = "both" if "opencode" in harnesses else state.get("ui", "both")
         ctx_size = rec["ctx_size"]
         kv_type = rec["kv_type"]
         local_only = False
@@ -5164,11 +5861,12 @@ def menu_install_stack(
         rec_pack_idx = next((idx for idx, (lbl, _) in enumerate(packs) if "[Recommended]" in lbl), 0)
         rec_pack_label, rec_pack_items = packs[rec_pack_idx]
         rec_model_names = ", ".join(x["ollama"] or x["alias"] for x in rec_pack_items)
+        harness_summary = ", ".join(HARNESS_LABELS[h] for h in harnesses)
 
         print(f"\n  {ui_bold('Express Setup Plan (Tailored to Your PC):')}")
-        print("    • AI Assistant App  : OpenCode Desktop (GUI) + Terminal CLI")
+        print(f"    • Coding Harness(es): {harness_summary}")
         print("    • AI Engines        : Ollama + llama.cpp (shares model files once — 0 duplicates)")
-        print(f"    • Memory Settings   : {ctx_size:,} token memory, {kv_type} cache, Auto-Unload when you close OpenCode")
+        print(f"    • Memory Settings   : {ctx_size:,} token memory, {kv_type} cache, Auto-Unload on harness exit")
         print(f"    • Starter AI Models : {rec_pack_label}")
         print(f"                          ({rec_model_names})")
         if sys_info["os"] == "linux" and gpu_vendor == "amd" and ram_gb >= 16 and hw.get("is_unified", False):
@@ -5187,6 +5885,8 @@ def menu_install_stack(
             download_rec_pack = False
         selected_pack_items = rec_pack_items if download_rec_pack else []
     else:
+        harnesses = normalize_harnesses(cli_harnesses) if cli_harnesses else _prompt_select_harnesses(state.get("harnesses", ["opencode"]))
+
         print("\n1) Choose AI Engine(s) (runs AI models behind the scenes):")
         print("  1) Ollama only    — Simplest setup, great all-around compatibility")
         print("  2) llama.cpp only — Lightweight, direct GGUF model runner")
@@ -5195,12 +5895,14 @@ def menu_install_stack(
         backend = {"1": "ollama", "2": "llamacpp", "3": "both"}.get(b_ch, "both")
         default_provider = "llama.cpp" if backend == "llamacpp" else "ollama"
 
-        print("\n2) Choose OpenCode App Interface:")
-        print("  1) Terminal App (CLI)")
-        print("  2) Visual Desktop App (GUI)")
-        print("  3) Both Desktop App + Terminal CLI [Recommended]")
-        u_ch = input("Select [1-3] (default 3): ").strip() or "3"
-        ui = {"1": "cli", "2": "gui", "3": "both"}.get(u_ch, "both")
+        ui = state.get("ui", "both")
+        if "opencode" in harnesses:
+            print("\n2) Choose OpenCode App Interface:")
+            print("  1) Terminal App (CLI)")
+            print("  2) Visual Desktop App (GUI)")
+            print("  3) Both Desktop App + Terminal CLI [Recommended]")
+            u_ch = input("Select [1-3] (default 3): ").strip() or "3"
+            ui = {"1": "cli", "2": "gui", "3": "both"}.get(u_ch, "both")
 
         ctx_input = input(f"\nContext length (AI short-term memory) [Enter for auto-recommended {rec['ctx_size']}]: ").strip()
         ctx_size = int(ctx_input) if (ctx_input.isdigit() and int(ctx_input) >= 2048) else rec["ctx_size"]
@@ -5209,14 +5911,15 @@ def menu_install_stack(
             if (rec["offer_f16_kv"] and prompt_yes_no("Use unquantized f16 KV cache (best quality for >=128 GiB RAM)?", default=True))
             else rec["kv_type"]
         )
-        local_only = prompt_yes_no("Lock OpenCode to 100% offline/local models only (hide built-in cloud models)?", default=False)
-        auto_unload = prompt_yes_no("Automatically free GPU/RAM memory whenever you close OpenCode?", default=True)
+        local_only = prompt_yes_no("Lock OpenCode to 100% offline/local models only (hide built-in cloud models)?", default=False) if "opencode" in harnesses else False
+        auto_unload = prompt_yes_no("Automatically free GPU/RAM memory whenever you close your coding harness?", default=True)
         ollama_keep_alive = state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE)
         selected_pack_items = None
 
     state.update({
         "backend": backend,
         "default_provider": default_provider,
+        "harnesses": harnesses,
         "ui": ui,
         "ctx_size": ctx_size,
         "kv_type": kv_type,
@@ -5244,10 +5947,15 @@ def menu_install_stack(
     if backend in ("llamacpp", "both"):
         install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"], hw_profile=hw)
 
-    if ui in ("cli", "both"):
-        install_or_update_opencode_cli(sys_info, installs["opencode_cli"])
-    if ui in ("gui", "both"):
-        install_or_update_opencode_desktop(sys_info, installs["opencode_desktop"])
+    if "opencode" in harnesses:
+        if ui in ("cli", "both"):
+            install_or_update_opencode_cli(sys_info, installs["opencode_cli"])
+        if ui in ("gui", "both"):
+            install_or_update_opencode_desktop(sys_info, installs["opencode_desktop"])
+    if "oppi" in harnesses:
+        install_or_update_oppi(sys_info, installs["oppi"])
+    if "deepseek_harness" in harnesses:
+        install_or_update_deepseek_harness(sys_info, installs["deepseek_harness"])
 
     if selected_pack_items is None:
         packs = get_curated_packs(ram_gb, backend, hw_profile=hw)
@@ -5285,7 +5993,9 @@ def menu_install_stack(
             ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor, hw_profile=hw,
         )
 
-    chosen_provider, chosen_model = sync_opencode_v2_config(
+    chosen_provider, chosen_model = sync_all_harness_configs(
+        sys_info,
+        state,
         backend=backend,
         ctx_limit=ctx_size,
         local_only=local_only,
@@ -5293,13 +6003,19 @@ def menu_install_stack(
         fallback_model=rec["default_fallback_model"],
     )
     if auto_unload:
-        print("\n==> Enabling automatic memory cleanup when OpenCode closes...")
+        print("\n==> Enabling automatic memory cleanup when coding harnesses close...")
         install_and_start_opencode_reaper(sys_info)
     else:
         stop_and_remove_opencode_reaper(sys_info, delete_files=False)
 
     audit_and_cleanup_duplicates(sys_info, backend)
-    print_getting_started_guide(sys_info, ui=ui, default_provider=chosen_provider, default_model=chosen_model)
+    print_getting_started_guide(
+        sys_info,
+        ui=ui,
+        default_provider=chosen_provider,
+        default_model=chosen_model,
+        harnesses=harnesses,
+    )
 
 
 def menu_switch_engine(
@@ -5325,17 +6041,17 @@ def menu_switch_engine(
     cur_ka = get_configured_ollama_keep_alive(sys_info) or state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE)
 
     print("\n--- Switch Active Engine / Manage Services ---")
-    print(f"  Current backend : {state.get('backend', 'both')} | Default OpenCode provider: {state.get('default_provider', 'ollama')}")
+    print(f"  Current backend : {state.get('backend', 'both')} | Default provider: {state.get('default_provider', 'ollama')}")
     print(f"  Service status  : Ollama {'UP' if ollama_api_up() else 'DOWN'} (:{OLLAMA_PORT}) | llama-server {'UP' if llama_server_up() else 'DOWN'} (:{LLAMA_PORT})")
     print(f"  Loaded in VRAM  : {loaded_str}")
-    print(f"  Auto-Unload     : {'ACTIVE (releases models when OpenCode exits)' if reaper_active else 'OFF'} | Ollama keep_alive: {cur_ka}")
+    print(f"  Auto-Unload     : {'ACTIVE (releases models when OpenCode/Oppi/dsh exit)' if reaper_active else 'OFF'} | Ollama keep_alive: {cur_ka}")
     print("-" * 68)
-    print("  1) Switch to Ollama ONLY (stops llama-server, frees VRAM, syncs OpenCode)")
-    print("  2) Switch to llama.cpp ONLY (links Ollama GGUFs, stops Ollama, starts llama-server, syncs OpenCode)")
-    print("  3) Run BOTH Ollama + llama.cpp (shared models, switch models live inside OpenCode)")
-    print("  4) Change OpenCode Default Provider only (Ollama <-> llama.cpp, keep services running)")
+    print("  1) Switch to Ollama ONLY (stops llama-server, frees VRAM, syncs harnesses)")
+    print("  2) Switch to llama.cpp ONLY (links Ollama GGUFs, stops Ollama, starts llama-server, syncs harnesses)")
+    print("  3) Run BOTH Ollama + llama.cpp (shared models, switch models live inside harnesses)")
+    print("  4) Change Default Provider only (Ollama <-> llama.cpp, keep services running)")
     print("  5) Unload All Loaded Models from GPU/RAM NOW (keeps engines running)")
-    print(f"  6) {'Disable' if reaper_active else 'Enable'} Auto-Unload on OpenCode Exit / Set Ollama Keep-Alive")
+    print(f"  6) {'Disable' if reaper_active else 'Enable'} Auto-Unload on Harness Exit / Set Ollama Keep-Alive")
     print("  7) Stop BOTH Services")
     print("  0) Back")
     s_ch = input("  Choose [0-7]: ").strip()
@@ -5354,7 +6070,7 @@ def menu_switch_engine(
         state["backend"] = "ollama"
         state["default_provider"] = "ollama"
         save_state(state)
-        sync_opencode_v2_config(backend="ollama", ctx_limit=ctx_size, local_only=local_only, default_provider="ollama", fallback_model=hw_rec["default_fallback_model"])
+        sync_all_harness_configs(sys_info, state, backend="ollama", ctx_limit=ctx_size, local_only=local_only, default_provider="ollama", fallback_model=hw_rec["default_fallback_model"])
         print("  Switched to Ollama ONLY.")
 
     elif s_ch == "2":
@@ -5369,7 +6085,7 @@ def menu_switch_engine(
         state["backend"] = "llamacpp"
         state["default_provider"] = "llama.cpp"
         save_state(state)
-        sync_opencode_v2_config(backend="llamacpp", ctx_limit=ctx_size, local_only=local_only, default_provider="llama.cpp", fallback_model=hw_rec["default_fallback_model"])
+        sync_all_harness_configs(sys_info, state, backend="llamacpp", ctx_limit=ctx_size, local_only=local_only, default_provider="llama.cpp", fallback_model=hw_rec["default_fallback_model"])
         print("  Switched to llama.cpp ONLY.")
 
     elif s_ch == "3":
@@ -5380,17 +6096,17 @@ def menu_switch_engine(
         ensure_ollama_running(sys_info)
         sync_shared_models_between_engines("both")
         configure_and_start_llama_server(sys_info, installs["llamacpp"], ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor, hw_profile=hw_profile)
-        dp = input("  Default provider in OpenCode? [1] Ollama  [2] llama.cpp (default 1): ").strip()
+        dp = input("  Default provider across harnesses? [1] Ollama  [2] llama.cpp (default 1): ").strip()
         default_provider = "llama.cpp" if dp == "2" else "ollama"
         state["backend"] = "both"
         state["default_provider"] = default_provider
         save_state(state)
-        sync_opencode_v2_config(backend="both", ctx_limit=ctx_size, local_only=local_only, default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
-        print(f"  Both engines running! Default OpenCode provider: {default_provider}.")
-        print("  Tip: Inside OpenCode, use /models to switch between Ollama and llama.cpp models anytime.")
+        sync_all_harness_configs(sys_info, state, backend="both", ctx_limit=ctx_size, local_only=local_only, default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
+        print(f"  Both engines running! Default provider: {default_provider}.")
+        print("  Tip: Switch between Ollama and llama.cpp models live inside OpenCode (/models), Oppi (/model), or dsh.")
 
     elif s_ch == "4":
-        dp = input("  Set OpenCode default provider to [1] Ollama or [2] llama.cpp: ").strip()
+        dp = input("  Set default provider to [1] Ollama or [2] llama.cpp: ").strip()
         if dp not in ("1", "2"):
             return
         default_provider = "ollama" if dp == "1" else "llama.cpp"
@@ -5413,20 +6129,20 @@ def menu_switch_engine(
         state["backend"] = cur_backend
         state["default_provider"] = default_provider
         save_state(state)
-        sync_opencode_v2_config(backend=cur_backend, ctx_limit=ctx_size, local_only=local_only, default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
+        sync_all_harness_configs(sys_info, state, backend=cur_backend, ctx_limit=ctx_size, local_only=local_only, default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
 
     elif s_ch == "5":
         unload_all_loaded_models(sys_info, gpu_vendor, installs, state, hw_profile=hw_profile)
 
     elif s_ch == "6":
         if reaper_active:
-            print("\n==> Disabling OpenCode exit auto-unload watcher...")
+            print("\n==> Disabling harness exit auto-unload watcher...")
             stop_and_remove_opencode_reaper(sys_info, delete_files=False)
             state["auto_unload_on_exit"] = False
             save_state(state)
             print("  Auto-unload watcher disabled.")
         else:
-            print("\n==> Enabling OpenCode exit auto-unload watcher...")
+            print("\n==> Enabling harness exit auto-unload watcher...")
             install_and_start_opencode_reaper(sys_info)
             state["auto_unload_on_exit"] = True
             save_state(state)
@@ -5463,14 +6179,16 @@ def menu_update_stack(
     while True:
         installs = detect_component_installs(sys_info)
         print("\n--- Update Stack In-Place (Never Installs Duplicate Copies) ---")
-        print("  1) Update ENTIRE Stack (all installed components + resync shared models)")
-        print("  2) Update OpenCode CLI only")
-        print("  3) Update OpenCode Desktop (GUI) only")
-        print("  4) Update Ollama only")
-        print("  5) Update llama.cpp (llama-server) only")
-        print("  6) Update / Refresh installed model weights")
+        print("  1) Update ENTIRE Stack (all installed harnesses, engines & resync models)")
+        print("  2) Update / Install OpenCode CLI only")
+        print("  3) Update / Install OpenCode Desktop (GUI) only")
+        print("  4) Update / Install Oppi (Pi + Hugging Face Oppi) only")
+        print("  5) Update / Install DeepSeek Harness (dsh) only")
+        print("  6) Update Ollama only")
+        print("  7) Update llama.cpp (llama-server) only")
+        print("  8) Update / Refresh installed model weights")
         print("  0) Back")
-        ch = input("Select [0-6]: ").strip()
+        ch = input("Select [0-8]: ").strip()
 
         if ch == "0":
             return
@@ -5492,7 +6210,13 @@ def menu_update_stack(
                 install_or_update_opencode_cli(sys_info, installs["opencode_cli"])
             if installs["opencode_desktop"]:
                 install_or_update_opencode_desktop(sys_info, installs["opencode_desktop"])
-            sync_opencode_v2_config(
+            if installs["oppi"] or "oppi" in state.get("harnesses", []):
+                install_or_update_oppi(sys_info, installs["oppi"])
+            if installs["deepseek_harness"] or "deepseek_harness" in state.get("harnesses", []):
+                install_or_update_deepseek_harness(sys_info, installs["deepseek_harness"])
+            sync_all_harness_configs(
+                sys_info,
+                state,
                 backend=backend,
                 ctx_limit=ctx_size,
                 local_only=state.get("local_only", False),
@@ -5504,14 +6228,34 @@ def menu_update_stack(
             print("\nEntire stack updated!")
         elif ch == "2":
             install_or_update_opencode_cli(sys_info, installs["opencode_cli"])
+            if "opencode" not in state.get("harnesses", []):
+                state["harnesses"] = normalize_harnesses(list(state.get("harnesses", [])) + ["opencode"])
+                save_state(state)
+            sync_opencode_v2_config(backend=backend, ctx_limit=ctx_size, local_only=state.get("local_only", False), default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
         elif ch == "3":
             install_or_update_opencode_desktop(sys_info, installs["opencode_desktop"])
+            if "opencode" not in state.get("harnesses", []):
+                state["harnesses"] = normalize_harnesses(list(state.get("harnesses", [])) + ["opencode"])
+                save_state(state)
+            sync_opencode_v2_config(backend=backend, ctx_limit=ctx_size, local_only=state.get("local_only", False), default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
         elif ch == "4":
+            install_or_update_oppi(sys_info, installs["oppi"])
+            if "oppi" not in state.get("harnesses", []):
+                state["harnesses"] = normalize_harnesses(list(state.get("harnesses", [])) + ["oppi"])
+                save_state(state)
+            sync_oppi_config(backend=backend, ctx_limit=ctx_size, default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
+        elif ch == "5":
+            install_or_update_deepseek_harness(sys_info, installs["deepseek_harness"])
+            if "deepseek_harness" not in state.get("harnesses", []):
+                state["harnesses"] = normalize_harnesses(list(state.get("harnesses", [])) + ["deepseek_harness"])
+                save_state(state)
+            sync_deepseek_harness_config(sys_info=sys_info, backend=backend, ctx_limit=ctx_size, default_provider=default_provider, fallback_model=hw_rec["default_fallback_model"])
+        elif ch == "6":
             install_or_update_ollama(
                 sys_info, gpu_vendor, installs["ollama"],
                 ctx_size=ctx_size, kv_type=kv_type, keep_alive=ollama_keep_alive, hw_profile=hw_profile,
             )
-        elif ch == "5":
+        elif ch == "7":
             install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"], hw_profile=hw_profile)
             if backend in ("llamacpp", "both"):
                 sync_shared_models_between_engines(backend)
@@ -5519,14 +6263,16 @@ def menu_update_stack(
                     sys_info, detect_component_installs(sys_info)["llamacpp"],
                     ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor, hw_profile=hw_profile,
                 )
-                sync_opencode_v2_config(
+                sync_all_harness_configs(
+                    sys_info,
+                    state,
                     backend=backend,
                     ctx_limit=ctx_size,
                     local_only=state.get("local_only", False),
                     default_provider=default_provider,
                     fallback_model=hw_rec["default_fallback_model"],
                 )
-        elif ch == "6":
+        elif ch == "8":
             ol_models = get_installed_ollama_models()
             if ol_models:
                 ensure_ollama_running(sys_info)
@@ -5543,7 +6289,9 @@ def menu_update_stack(
                         sys_info, installs["llamacpp"],
                         ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor, hw_profile=hw_profile,
                     )
-                sync_opencode_v2_config(
+                sync_all_harness_configs(
+                    sys_info,
+                    state,
                     backend=backend,
                     ctx_limit=ctx_size,
                     local_only=state.get("local_only", False),
@@ -5652,7 +6400,9 @@ def menu_download_models(
                     ctx_size=ctx_size, kv_type=state.get("kv_type", hw_rec["kv_type"]),
                     gpu_vendor=gpu_vendor, hw_profile=hw_profile,
                 )
-            sync_opencode_v2_config(
+            sync_all_harness_configs(
+                sys_info,
+                state,
                 backend=backend,
                 ctx_limit=ctx_size,
                 local_only=state.get("local_only", False),
@@ -5867,6 +6617,29 @@ def uninstall_opencode_desktop_component(sys_info: Dict[str, str], installs: Lis
             _safe_remove_path(desktop_entry)
 
 
+def uninstall_oppi_component(sys_info: Dict[str, str], installs: List[Dict], remove_config: bool = False) -> None:
+    """Removes detected Oppi (Pi coding agent CLI) installations and optionally ~/.pi."""
+    print("\n==> Removing Oppi (Pi Coding Agent + Hugging Face Oppi)...")
+    for item in installs:
+        remove_component_installation("oppi", item, sys_info)
+    pi_bin_dir = Path.home() / ".pi" / "bin"
+    if pi_bin_dir.exists():
+        _safe_remove_path(pi_bin_dir)
+    if remove_config:
+        pi_root = Path.home() / ".pi"
+        if pi_root.exists():
+            _safe_remove_path(pi_root)
+
+
+def uninstall_deepseek_harness_component(sys_info: Dict[str, str], installs: List[Dict], remove_config: bool = False) -> None:
+    """Removes detected DeepSeek Harness (dsh) installations and optionally ~/.dsh."""
+    print("\n==> Removing DeepSeek Harness (dsh — @deepseek-ai/dsh)...")
+    for item in installs:
+        remove_component_installation("deepseek_harness", item, sys_info)
+    if remove_config and DSH_CONFIG_DIR.exists():
+        _safe_remove_path(DSH_CONFIG_DIR)
+
+
 def remove_ollama_model_stores(sys_info: Dict[str, str]) -> None:
     """Deletes all Ollama model stores (blobs & manifests) safely."""
     print("\n==> Removing Ollama model stores & downloaded weights...")
@@ -5923,6 +6696,7 @@ def remove_opencode_configs_and_cache(
     state.update({
         "backend": "both",
         "default_provider": "ollama",
+        "harnesses": ["opencode"],
         "ui": "both",
         "ctx_size": default_ctx,
         "kv_type": default_kv,
@@ -6007,8 +6781,14 @@ def menu_remove_specific_models(
                 gpu_vendor=gpu_vendor,
                 hw_profile=hw_profile,
             )
-    if (OPENCODE_CONFIG_DIR / "opencode.json").exists():
-        sync_opencode_v2_config(
+    if (
+        (OPENCODE_CONFIG_DIR / "opencode.json").exists()
+        or (PI_CONFIG_DIR / "models.json").exists()
+        or (DSH_CONFIG_DIR / "cordis.patch.yml").exists()
+    ):
+        sync_all_harness_configs(
+            sys_info,
+            state,
             backend=backend,
             ctx_limit=state.get("ctx_size", hw_rec["ctx_size"]),
             local_only=state.get("local_only", False),
@@ -6036,6 +6816,9 @@ def menu_uninstall_stack(
         lc_dirs = [d for d in mdir.iterdir() if d.is_dir()] if mdir.exists() else []
         oc_data_dirs = [d for d in _get_opencode_data_dirs(sys_info) if d.exists()]
         oc_data_bytes = sum(_dir_size_bytes(d) for d in oc_data_dirs)
+        pi_root = Path.home() / ".pi"
+        pi_bytes = _dir_size_bytes(pi_root) if pi_root.exists() else 0
+        dsh_bytes = _dir_size_bytes(DSH_CONFIG_DIR) if DSH_CONFIG_DIR.exists() else 0
         has_ttm = (sys_info["os"] == "linux" and gpu_vendor == "amd" and _has_linux_amd_ttm_tweaks())
 
         def _fmt_list(lst: List[Dict]) -> str:
@@ -6049,6 +6832,8 @@ def menu_uninstall_stack(
         print("  Detected Components & Storage:")
         print(f"    - OpenCode CLI     : {_fmt_list(installs['opencode_cli'])}")
         print(f"    - OpenCode Desktop : {_fmt_list(installs['opencode_desktop'])}")
+        print(f"    - Oppi (Pi Agent)  : {_fmt_list(installs['oppi'])} (config: {_format_bytes(pi_bytes)})")
+        print(f"    - DeepSeek (dsh)   : {_fmt_list(installs['deepseek_harness'])} (config: {_format_bytes(dsh_bytes)})")
         print(f"    - Ollama           : {_fmt_list(installs['ollama'])}")
         print(f"    - llama.cpp        : {_fmt_list(installs['llamacpp'])}")
         print(f"    - Ollama Models    : {len(ol_roots)} dir(s), {_format_bytes(ol_models_bytes)} ({len(ol_models_list)} model(s))")
@@ -6057,9 +6842,9 @@ def menu_uninstall_stack(
         if sys_info["os"] == "linux" and gpu_vendor == "amd":
             print(f"    - AMD TTM Tweaks   : {'Configured (/etc/modprobe.d or bootloader)' if has_ttm else 'Not configured'}")
         print("-" * 80)
-        print("  1) FULLY REMOVE ENTIRE AI STACK (all engines, OpenCode CLI/GUI, configs & ALL models)")
+        print("  1) FULLY REMOVE ENTIRE AI STACK (all engines, OpenCode/Oppi/dsh, configs & ALL models)")
         print("  2) Choose specific components to remove (selective checklist)")
-        print("  3) Remove specific downloaded models only (keep engines & OpenCode)")
+        print("  3) Remove specific downloaded models only (keep engines & harnesses)")
         print("  0) Back")
         print("=" * 80)
 
@@ -6071,6 +6856,8 @@ def menu_uninstall_stack(
             total_model_bytes = ol_models_bytes + lc_bytes
             print("\n  [WARNING] FULL REMOVAL will permanently stop and delete:")
             print("    - OpenCode CLI & OpenCode Desktop (GUI)")
+            print("    - Oppi (Pi Coding Agent + ~/.pi config)")
+            print("    - DeepSeek Harness (dsh + ~/.dsh config)")
             print("    - Ollama engine, system services & environment overrides")
             print("    - llama.cpp (llama-server / llama-cli) & background services")
             print(f"    - ALL downloaded AI models ({_format_bytes(total_model_bytes)} across Ollama stores + {mdir})")
@@ -6090,6 +6877,8 @@ def menu_uninstall_stack(
             uninstall_ollama_component(sys_info, installs["ollama"])
             uninstall_opencode_cli_component(sys_info, installs["opencode_cli"])
             uninstall_opencode_desktop_component(sys_info, installs["opencode_desktop"])
+            uninstall_oppi_component(sys_info, installs["oppi"], remove_config=True)
+            uninstall_deepseek_harness_component(sys_info, installs["deepseek_harness"], remove_config=True)
             remove_ollama_model_stores(sys_info)
             remove_llama_models_dir()
             remove_opencode_configs_and_cache(sys_info, state, default_ctx=hw_rec["ctx_size"], default_kv=hw_rec["kv_type"])
@@ -6103,6 +6892,8 @@ def menu_uninstall_stack(
             options: List[Tuple[str, str]] = [
                 ("opencode_cli", f"OpenCode CLI ({'installed' if installs['opencode_cli'] else 'not found'})"),
                 ("opencode_desktop", f"OpenCode Desktop GUI ({'installed' if installs['opencode_desktop'] else 'not found'})"),
+                ("oppi", f"Oppi / Pi coding agent + ~/.pi config ({'installed' if installs['oppi'] else 'not found'}, {_format_bytes(pi_bytes)})"),
+                ("deepseek_harness", f"DeepSeek Harness (dsh) + ~/.dsh config ({'installed' if installs['deepseek_harness'] else 'not found'}, {_format_bytes(dsh_bytes)})"),
                 ("ollama", f"Ollama engine & service ({'installed' if installs['ollama'] else 'not found'})"),
                 ("llamacpp", f"llama.cpp / llama-server & service ({'installed' if installs['llamacpp'] else 'not found'})"),
                 ("ollama_models", f"Ollama downloaded models ({_format_bytes(ol_models_bytes)}, {len(ol_models_list)} model(s))"),
@@ -6154,6 +6945,10 @@ def menu_uninstall_stack(
                 uninstall_opencode_cli_component(sys_info, installs["opencode_cli"])
             if "opencode_desktop" in selected_keys:
                 uninstall_opencode_desktop_component(sys_info, installs["opencode_desktop"])
+            if "oppi" in selected_keys:
+                uninstall_oppi_component(sys_info, installs["oppi"], remove_config=True)
+            if "deepseek_harness" in selected_keys:
+                uninstall_deepseek_harness_component(sys_info, installs["deepseek_harness"], remove_config=True)
             if "ollama_models" in selected_keys:
                 remove_ollama_model_stores(sys_info)
             if "llama_models" in selected_keys:
@@ -6168,7 +6963,14 @@ def menu_uninstall_stack(
                 remaining = detect_component_installs(sys_info)
                 has_ol = bool(remaining["ollama"])
                 has_lc = bool(remaining["llamacpp"])
-                has_oc = bool(remaining["opencode_cli"] or remaining["opencode_desktop"])
+                rem_harnesses: List[str] = []
+                if remaining["opencode_cli"] or remaining["opencode_desktop"]:
+                    rem_harnesses.append("opencode")
+                if remaining["oppi"]:
+                    rem_harnesses.append("oppi")
+                if remaining["deepseek_harness"]:
+                    rem_harnesses.append("deepseek_harness")
+                has_any_harness = bool(rem_harnesses)
 
                 if ("ollama_models" in selected_keys or "ollama" in selected_keys) and has_lc and "llama_models" not in selected_keys:
                     sync_shared_models_between_engines("llamacpp")
@@ -6182,7 +6984,7 @@ def menu_uninstall_stack(
                             hw_profile=hw_profile,
                         )
 
-                if has_oc and (has_ol or has_lc):
+                if has_any_harness and (has_ol or has_lc):
                     new_backend = "both" if (has_ol and has_lc and state.get("backend") == "both") else ("ollama" if has_ol and not has_lc else ("llamacpp" if has_lc and not has_ol else state.get("backend", "both")))
                     new_dp = state.get("default_provider", "ollama")
                     if new_backend == "ollama":
@@ -6191,8 +6993,11 @@ def menu_uninstall_stack(
                         new_dp = "llama.cpp"
                     state["backend"] = new_backend
                     state["default_provider"] = new_dp
+                    state["harnesses"] = rem_harnesses
                     save_state(state)
-                    sync_opencode_v2_config(
+                    sync_all_harness_configs(
+                        sys_info,
+                        state,
                         backend=new_backend,
                         ctx_limit=state.get("ctx_size", hw_rec["ctx_size"]),
                         local_only=state.get("local_only", False),
@@ -6200,7 +7005,7 @@ def menu_uninstall_stack(
                         fallback_model=hw_rec["default_fallback_model"],
                     )
 
-                if not has_oc or (not has_ol and not has_lc):
+                if not has_any_harness or (not has_ol and not has_lc):
                     stop_and_remove_opencode_reaper(sys_info, delete_files=True)
 
             print("\n  Selected component removal complete!")
@@ -6216,10 +7021,16 @@ def menu_uninstall_stack(
 def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="ai_stack_manager.py",
-        description="User-friendly, hardware-adaptive Local AI Coding Stack Manager (OpenCode + Ollama / llama.cpp).",
+        description="User-friendly, hardware-adaptive Local AI Coding Stack Manager (OpenCode, Oppi & DeepSeek Harness + Ollama / llama.cpp).",
     )
     parser.add_argument("--version", action="version", version=f"AI Coding Stack Manager {APP_VERSION}")
     parser.add_argument("--express", action="store_true", help="Jump straight into 1-Click Express Setup (recommended for beginners)")
+    parser.add_argument(
+        "--harnesses",
+        type=str,
+        default="",
+        help="Comma-separated harnesses for setup: opencode, oppi, deepseek (or 'all'), e.g. --harnesses opencode,oppi,deepseek",
+    )
     parser.add_argument("--status", action="store_true", help="Print a quick plain-English hardware & AI stack status summary and exit")
     parser.add_argument("--doctor", action="store_true", help="Run connection diagnostics & automatic repair immediately")
     parser.add_argument("--start", action="store_true", help="Start configured AI engines and exit")
@@ -6240,6 +7051,10 @@ def _print_quick_status(
     ol_up = ollama_api_up()
     lc_up = llama_server_up()
     reaper_up = opencode_reaper_running(sys_info)
+    oppi_status = (
+        "Installed (+ HF Oppi)" if (installs["oppi"] and is_oppi_extension_configured())
+        else ("Installed (Pi only)" if installs["oppi"] else "Not installed")
+    )
     print(f"\n{ui_bold('AI Coding Stack Manager')} v{APP_VERSION}")
     print(f"  PC Hardware : {sys_info['os']} ({sys_info['distro']}, {sys_info['arch']}) | {hw_profile['gpu_label']}")
     print(f"  Memory/Disk : {ram_gb} GiB RAM | {hw_profile['physical_cores']}C/{hw_profile['cpu_threads']}T CPU | {get_free_disk_gb()} GiB free disk")
@@ -6247,6 +7062,8 @@ def _print_quick_status(
     print(f"  Recommended : ctx={hw_rec['ctx_size']:,}, kv={hw_rec['kv_type']}, accel={hw_profile['accel_backend']}")
     print(f"  OpenCode CLI: {'Installed' if installs['opencode_cli'] else 'Not installed'}")
     print(f"  OpenCode App: {'Installed' if installs['opencode_desktop'] else 'Not installed'}")
+    print(f"  Oppi (Pi)   : {oppi_status}")
+    print(f"  DeepSeek dsh: {'Installed' if installs['deepseek_harness'] else 'Not installed'}")
     print(f"  Ollama      : {'Running' if ol_up else ('Stopped' if installs['ollama'] else 'Not installed')}")
     print(f"  llama.cpp   : {'Running' if lc_up else ('Stopped' if installs['llamacpp'] else 'Not installed')}")
     print(f"  Auto-Unload : {'Active' if reaper_up else 'Inactive'}")
@@ -6262,6 +7079,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     hw_profile = detect_hardware_profile(sys_info, ram_gb, gpu_vendor)
     hw_rec = recommend_hardware_defaults(ram_gb, gpu_vendor, hw_profile)
     state = load_state(default_ctx=hw_rec["ctx_size"], default_kv=hw_rec["kv_type"])
+    cli_harnesses = normalize_harnesses(args.harnesses) if args.harnesses else None
 
     if args.status:
         installs = detect_component_installs(sys_info)
@@ -6291,7 +7109,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         diagnose_and_repair_connection(sys_info, gpu_vendor, installs, state, hw_profile=hw_profile)
         return
     if args.express:
-        menu_install_stack(sys_info, ram_gb, gpu_vendor, state, hw_profile=hw_profile, express_mode=True)
+        menu_install_stack(
+            sys_info, ram_gb, gpu_vendor, state,
+            hw_profile=hw_profile, express_mode=True, cli_harnesses=cli_harnesses,
+        )
         return
 
     cur_fp = get_hardware_fingerprint(sys_info, ram_gb, hw_profile)
@@ -6335,6 +7156,9 @@ def main(argv: Optional[List[str]] = None) -> None:
                 return ui_dim("Not installed")
             dup_tag = ui_yellow(f" [DUPLICATES: {len(lst)}!]") if len(lst) > 1 else ""
             ver = get_tool_version(cmd_name, lst) if key != "opencode_desktop" else f"Installed ({lst[0]['source']})"
+            if key == "oppi":
+                oppi_tag = " + HF Oppi" if is_oppi_extension_configured() else " (Oppi not synced)"
+                ver = f"{ver}{oppi_tag}"
             return f"{ver}{dup_tag}"
 
         ol_up = ollama_api_up()
@@ -6353,21 +7177,34 @@ def main(argv: Optional[List[str]] = None) -> None:
         if loaded_lc:
             loaded_summary.append(f"llama.cpp: {', '.join(loaded_lc)}")
         reaper_str = (
-            ui_green("Active") + " (frees memory when OpenCode closes)"
+            ui_green("Active") + " (frees memory when OpenCode/Oppi/dsh close)"
             if reaper_up
             else (ui_yellow("Off [Enable via #6]") if (installs["ollama"] or installs["llamacpp"]) else ui_dim("Not configured"))
         )
         if loaded_summary:
             reaper_str += f" | Loaded: {' / '.join(loaded_summary)}"
 
-        has_any_app = bool(installs["opencode_cli"] or installs["opencode_desktop"])
+        has_any_app = bool(
+            installs["opencode_cli"]
+            or installs["opencode_desktop"]
+            or installs["oppi"]
+            or installs["deepseek_harness"]
+        )
         has_any_engine = bool(installs["ollama"] or installs["llamacpp"])
+        ready_cmds: List[str] = []
+        if installs["opencode_cli"] or installs["opencode_desktop"]:
+            ready_cmds.append("`opencode`")
+        if installs["oppi"]:
+            ready_cmds.append("`pi` (Oppi)")
+        if installs["deepseek_harness"]:
+            ready_cmds.append("`dsh web`")
+
         if not has_any_app and not has_any_engine:
             overall_status = ui_cyan("New PC detected — choose Option 1 for 1-Click Express Setup!")
         elif ol_needs_fix or lc_needs_fix:
             overall_status = ui_yellow("An AI engine is stopped — choose Option 8 to start & auto-fix.")
         elif has_any_app and (ol_up or lc_up):
-            overall_status = ui_green("Ready to use! Open OpenCode Desktop or run `opencode` in your terminal.")
+            overall_status = ui_green(f"Ready to use! Launch {' or '.join(ready_cmds)}.")
         else:
             overall_status = ui_yellow("Partially set up — choose Option 1 to finish setup.")
 
@@ -6375,7 +7212,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         lc_state = ui_green("Running") if lc_up else (ui_yellow("Stopped") if installs["llamacpp"] else ui_dim("Off"))
 
         print("\n" + "=" * 80)
-        print(f"  {ui_bold('Local AI Coding Stack Manager')} {ui_dim(f'v{APP_VERSION} • OpenCode + Ollama / llama.cpp')}")
+        print(f"  {ui_bold('Local AI Coding Stack Manager')} {ui_dim(f'v{APP_VERSION} • OpenCode / Oppi / DeepSeek + Ollama / llama.cpp')}")
         print("=" * 80)
         print(f"  Status   : {overall_status}")
         print(f"  Your PC  : {sys_info['os']} ({sys_info['distro']}, {sys_info['arch']}) | {hw_profile['gpu_label']}")
@@ -6387,16 +7224,17 @@ def main(argv: Optional[List[str]] = None) -> None:
             print(f"  {ui_yellow('[NOTICE]')} : Hardware change detected since last setup — use Option #7 to re-tune defaults.")
         print("-" * 80)
         print(f"  OpenCode : CLI: {fmt_inst('opencode_cli', 'opencode')} | Desktop App: {fmt_inst('opencode_desktop', 'opencode-desktop')}")
+        print(f"  Harnesses: Oppi (Pi): {fmt_inst('oppi', 'pi')} | DeepSeek (dsh): {fmt_inst('deepseek_harness', 'dsh')}")
         print(f"  Ollama   : {fmt_inst('ollama', 'ollama')} ({ol_state} :{OLLAMA_PORT}{ol_warn})")
         print(f"  llama.cpp: {fmt_inst('llamacpp', 'llama-server')} ({lc_state} :{LLAMA_PORT}{lc_warn})")
         print(f"  Settings : Engine={cur_backend} (default: {state.get('default_provider', 'ollama')}) | Memory={state.get('ctx_size', hw_rec['ctx_size']):,} tokens ({state.get('kv_type', hw_rec['kv_type'])})")
         print(f"  Cleanup  : Auto-Unload {reaper_str}")
         print("-" * 80)
-        print(f"  {ui_bold('1)')} Quick Setup / Install AI Stack          {ui_dim('(1-Click Express OR Custom setup)')}")
-        print(f"  {ui_bold('2)')} Check for Updates                       {ui_dim('(Update apps, engines & models safely)')}")
+        print(f"  {ui_bold('1)')} Quick Setup / Install AI Stack          {ui_dim('(OpenCode, Oppi & DeepSeek Harness)')}")
+        print(f"  {ui_bold('2)')} Check for Updates / Add a Harness       {ui_dim('(Update or add OpenCode/Oppi/dsh/engines)')}")
         print(f"  {ui_bold('3)')} Download More AI Models                 {ui_dim('(Free local models matched to your PC)')}")
         print(f"  {ui_bold('4)')} Clean Up Duplicates & Free Disk Space   {ui_dim('(Remove duplicate installs/temp files)')}")
-        print(f"  {ui_bold('5)')} Refresh & Sync Models with OpenCode     {ui_dim('(Make models show up in OpenCode)')}")
+        print(f"  {ui_bold('5)')} Refresh & Sync Models with Harnesses    {ui_dim('(Sync OpenCode, Oppi & DeepSeek configs)')}")
         print(f"  {ui_bold('6)')} Start / Stop Engines & Free Memory      {ui_dim('(Switch engines, unload RAM/VRAM now)')}")
         if is_linux_amd_unified:
             ttm_opt_desc = f"(Up to {target_gib_hint} GiB TTM + 4 GiB pool cap)"
@@ -6404,7 +7242,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         else:
             accel_opt_desc = f"({hw_profile['accel_backend']} acceleration & defaults)"
             print(f"  {ui_bold('7)')} PC Hardware Info & Auto-Tuning          {ui_dim(accel_opt_desc)}")
-        print(f"  {ui_bold('8)')} Fix Connection Issues (Auto-Repair)     {ui_dim('(One-click test & fix if OpenCode fails)')}")
+        print(f"  {ui_bold('8)')} Fix Connection Issues (Auto-Repair)     {ui_dim('(One-click test & fix for all harnesses)')}")
         print(f"  {ui_bold('9)')} Uninstall / Remove AI Stack             {ui_dim('(Remove everything or specific items)')}")
         print(f"  {ui_bold('h)')} Beginner’s Guide & Plain-English Help   {ui_dim('(New to local AI? Start here!)')}")
         print(f"  {ui_bold('0)')} Exit")
@@ -6423,7 +7261,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             elif ch in ("h", "?", "help"):
                 menu_beginners_guide(sys_info, ram_gb, hw_profile)
             elif ch == "1":
-                menu_install_stack(sys_info, ram_gb, gpu_vendor, state, hw_profile=hw_profile)
+                menu_install_stack(sys_info, ram_gb, gpu_vendor, state, hw_profile=hw_profile, cli_harnesses=cli_harnesses)
                 hw_changed = False
             elif ch == "2":
                 menu_update_stack(sys_info, gpu_vendor, state, hw_profile=hw_profile)
@@ -6445,7 +7283,9 @@ def main(argv: Optional[List[str]] = None) -> None:
                         gpu_vendor=gpu_vendor,
                         hw_profile=hw_profile,
                     )
-                chosen_provider, _ = sync_opencode_v2_config(
+                chosen_provider, _ = sync_all_harness_configs(
+                    sys_info,
+                    state,
                     backend=backend,
                     ctx_limit=state.get("ctx_size", hw_rec["ctx_size"]),
                     local_only=state.get("local_only", False),

@@ -1,6 +1,6 @@
 {
   "name": "AI Coding Stack Manager — Universal Hardware Auto-Adaptive",
-  "description": "Cross-platform, hardware-adaptive AI Coding Stack Manager (ai_stack_manager.py) for NVIDIA, AMD, Apple Silicon, Intel, and CPU-only PCs across Linux, macOS, and Windows.",
+  "description": "Cross-platform, hardware-adaptive AI Coding Stack Manager (ai_stack_manager.py) for OpenCode, Oppi, and DeepSeek Harness with Ollama & llama.cpp across Linux, macOS, and Windows.",
   "requestFramePermissions": [],
   "majorCapabilities": []
 }
