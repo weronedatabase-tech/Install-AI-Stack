@@ -60,6 +60,15 @@ if not defined PY_CMD (
     exit /b 1
 )
 
+if not exist "%~dp0ai_stack_manager.py" (
+    echo   [ERROR] ai_stack_manager.py was not found next to this launcher.
+    echo   Please download and unzip the full Install-AI-Stack folder from GitHub:
+    echo     https://github.com/weronedatabase-tech/Install-AI-Stack
+    echo.
+    pause
+    exit /b 1
+)
+
 %PY_CMD% "%~dp0ai_stack_manager.py" %*
 set "EXIT_CODE=%errorlevel%"
 

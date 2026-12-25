@@ -4,10 +4,30 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-if [ "$(id -u)" -eq 0 ]; then
+ALLOW_ROOT=0
+PASS_ARGS=()
+for arg in "$@"; do
+  if [ "$arg" = "--force" ]; then
+    ALLOW_ROOT=1
+  else
+    PASS_ARGS+=("$arg")
+  fi
+done
+
+if [ "$(id -u)" -eq 0 ] && [ "$ALLOW_ROOT" -ne 1 ]; then
   echo ""
   echo "  Note: Please run this launcher as your normal user (NOT with sudo)."
   echo "  The manager will ask for your sudo password only on steps that need it."
+  echo "  (In rootless Docker/CI containers where root is intentional, pass --force.)"
+  echo ""
+  exit 1
+fi
+
+if [ ! -f "$SCRIPT_DIR/ai_stack_manager.py" ]; then
+  echo ""
+  echo "  [ERROR] ai_stack_manager.py was not found next to this launcher."
+  echo "  Please download/clone the full Install-AI-Stack repository:"
+  echo "    https://github.com/weronedatabase-tech/Install-AI-Stack"
   echo ""
   exit 1
 fi
@@ -24,4 +44,4 @@ if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import sys; assert sys.
   exit 1
 fi
 
-exec python3 "$SCRIPT_DIR/ai_stack_manager.py" "$@"
+exec python3 "$SCRIPT_DIR/ai_stack_manager.py" "${PASS_ARGS[@]}"

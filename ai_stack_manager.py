@@ -22,9 +22,12 @@ import argparse
 import ctypes
 import datetime
 import errno
+import hashlib
+import http.client
 import json
 import os
 import platform
+import plistlib
 import re
 import shutil
 import socket
@@ -42,7 +45,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
-APP_VERSION = "3.7"
+APP_VERSION = "3.9"
 USER_AGENT = f"AI-Stack-Manager/{APP_VERSION}"
 LLAMA_PORT = 8080
 LLAMA_HOST = "127.0.0.1"
@@ -56,6 +59,12 @@ DSH_CONFIG_DIR = Path(os.environ["DSH_HOME"]).expanduser() if os.environ.get("DS
 DSH_GUI_REPO = "dsh-tauri/deepseek-harness-desktop"
 VALID_HARNESSES = ("opencode", "oppi", "deepseek_harness")
 VALID_UI_MODES = ("cli", "gui", "both")
+VALID_EXPERIENCE_MODES = ("beginner", "standard", "expert")
+EXPERIENCE_MODE_LABELS = {
+    "beginner": "Beginner (Guided & Simple)",
+    "standard": "Standard (Developer)",
+    "expert": "Expert (Full Telemetry & Control)",
+}
 HARNESS_LABELS = {
     "opencode": "OpenCode (Desktop GUI + CLI)",
     "oppi": "Oppi (pi-gui Desktop + Pi CLI)",
@@ -73,6 +82,8 @@ REAPER_LOG_FILE = OPENCODE_CONFIG_DIR / "model-reaper.log"
 DEFAULT_OLLAMA_KEEP_ALIVE = "5m"
 TTM_POOL_TARGET_GIB = 4
 TTM_POOL_TARGET_PAGES = TTM_POOL_TARGET_GIB * 1024 * 256  # 1048576 pages (4 GiB)
+_AUTO_YES = False
+_NO_REMOTE_INSTALLERS = False
 
 
 # ==============================================================================
@@ -185,6 +196,18 @@ def check_disk_space_for_pack(pack_label: str) -> bool:
 
 def format_friendly_error(exc: Exception) -> str:
     """Translates raw Python exceptions into clear, plain-English guidance for non-technical users."""
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code in (403, 429) and "github" in str(getattr(exc, "url", "")).lower():
+            return (
+                "GitHub temporarily rate-limited anonymous download/release requests from this network.\n"
+                "  Tip: Wait a few minutes and retry, OR set a free GITHUB_TOKEN environment variable for 5,000 req/hr.\n"
+                f"  Details: HTTP {exc.code} ({exc.reason})"
+            )
+        return (
+            f"The remote server returned an error (HTTP {exc.code}).\n"
+            "  Tip: This is usually temporary — wait a moment and try again.\n"
+            f"  Details: {exc}"
+        )
     if isinstance(exc, urllib.error.URLError):
         return (
             "Could not reach the internet to download files.\n"
@@ -210,6 +233,92 @@ def format_friendly_error(exc: Exception) -> str:
             f"  Details: {exc}"
         )
     return str(exc)
+
+
+def normalize_experience_mode(raw, default: str = "standard") -> str:
+    """Normalizes an expertise mode into 'beginner', 'standard', or 'expert'."""
+    tok = str(raw or "").strip().lower()
+    if tok in ("beginner", "simple", "guided", "easy", "basic"):
+        return "beginner"
+    if tok in ("expert", "advanced", "pro", "power", "devops"):
+        return "expert"
+    if tok in ("standard", "normal", "dev", "developer", "intermediate"):
+        return "standard"
+    return default
+
+
+def _atomic_write_text(dest: Path, content: str, encoding: str = "utf-8") -> None:
+    """Writes text atomically via a same-directory temporary file + os.replace() to prevent corrupt configs."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as fh:
+            fh.write(content)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp_path), str(dest))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _backup_file_with_rotation(dest: Path, new_content: Optional[str] = None, keep: int = 5) -> Optional[Path]:
+    """
+    Creates a timestamped backup of dest only if dest exists and differs from new_content,
+    then prunes older backups beyond `keep` so config directories stay clean.
+    """
+    if not dest.exists():
+        return None
+    if new_content is not None:
+        try:
+            if dest.read_text(encoding="utf-8", errors="ignore") == new_content:
+                return None
+        except Exception:
+            pass
+    ts = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    bak_path = dest.parent / f"{dest.name}.bak.{ts}"
+    try:
+        shutil.copy2(dest, bak_path)
+    except Exception:
+        return None
+    try:
+        baks = sorted(dest.parent.glob(f"{dest.name}.bak.*"), key=lambda p: p.name, reverse=True)
+        for old in baks[keep:]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return bak_path
+
+
+def _safe_extract_archive(archive_path: Path, target_dir: Path) -> None:
+    """Safely extracts a .zip or .tar.* archive into target_dir, guarding against path traversal (Zip Slip)."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = target_dir.resolve()
+
+    def _assert_within_root(member_name: str) -> None:
+        dest = (resolved_root / member_name).resolve()
+        if dest != resolved_root and resolved_root not in dest.parents:
+            raise RuntimeError(f"Blocked unsafe archive path outside target directory: {member_name!r}")
+
+    name_low = archive_path.name.lower()
+    if name_low.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                _assert_within_root(info.filename)
+            zf.extractall(target_dir)
+    else:
+        with tarfile.open(archive_path, "r:*") as tf:
+            for member in tf.getmembers():
+                _assert_within_root(member.name)
+            try:
+                tf.extractall(target_dir, filter="data")
+            except TypeError:
+                # Python < 3.12 compatibility (filter parameter was added in 3.12)
+                tf.extractall(target_dir)
 
 
 def normalize_harnesses(raw) -> List[str]:
@@ -374,6 +483,7 @@ def load_state(default_ctx: int = 32768, default_kv: str = "q8_0") -> Dict:
         "harnesses": ["opencode"],
         "ui": "both",
         "harness_ui": {h: "both" for h in VALID_HARNESSES},
+        "experience_mode": "standard",
         "ctx_size": default_ctx,
         "kv_type": default_kv,
         "local_only": False,
@@ -390,6 +500,7 @@ def load_state(default_ctx: int = 32768, default_kv: str = "q8_0") -> Dict:
     defaults["harnesses"] = normalize_harnesses(defaults.get("harnesses", ["opencode"]))
     defaults["ui"] = normalize_ui_mode(defaults.get("ui", "both"), default="both")
     defaults["harness_ui"] = normalize_harness_ui_map(defaults.get("harness_ui"), fallback_ui=defaults["ui"])
+    defaults["experience_mode"] = normalize_experience_mode(defaults.get("experience_mode", "standard"))
     return defaults
 
 
@@ -404,8 +515,7 @@ def get_hardware_fingerprint(sys_info: Dict[str, str], ram_gb: float, hw_profile
 
 
 def save_state(state: Dict) -> None:
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(STATE_FILE, json.dumps(state, indent=2) + "\n")
 
 
 def detect_os() -> Dict[str, str]:
@@ -442,14 +552,35 @@ def detect_os() -> Dict[str, str]:
     return {"os": sys_name, "arch": arch_norm, "distro": distro, "family": distro_family}
 
 
+def _detect_linux_cgroup_ram_gb() -> Optional[float]:
+    """Reads Linux container cgroup v2/v1 memory limit in GiB if constrained below host RAM."""
+    for p in (Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")):
+        if p.exists():
+            try:
+                raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw.isdigit():
+                    val = int(raw)
+                    # Ignore kernel sentinel "unlimited" values (>= 1 TiB * 1024)
+                    if 64 * 1024 * 1024 <= val < (1 << 50):
+                        return round(val / (1024 ** 3), 1)
+            except Exception:
+                pass
+    return None
+
+
 def get_ram_gb() -> float:
     sys_name = platform.system().lower()
     try:
         if sys_name == "linux":
+            host_gb = None
             with open("/proc/meminfo", "r", encoding="utf-8") as f:
                 for line in f:
                     if line.startswith("MemTotal:"):
-                        return round(int(line.split()[1]) / (1024 * 1024), 1)
+                        host_gb = round(int(line.split()[1]) / (1024 * 1024), 1)
+                        break
+            if host_gb is not None:
+                cg_gb = _detect_linux_cgroup_ram_gb()
+                return min(host_gb, cg_gb) if (cg_gb is not None and cg_gb > 0) else host_gb
         elif sys_name == "darwin":
             out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()
             return round(int(out) / (1024 ** 3), 1)
@@ -472,7 +603,8 @@ def get_ram_gb() -> float:
             return round(stat.ullTotalPhys / (1024 ** 3), 1)
     except Exception:
         pass
-    return 16.0
+    print("  [WARNING] Could not detect physical RAM automatically — using conservative 8.0 GiB fallback.", file=sys.stderr)
+    return 8.0
 
 
 def get_llama_models_dir() -> Path:
@@ -752,16 +884,51 @@ def _detect_linux_gpus() -> List[Dict]:
     return gpus
 
 
+def _parse_macos_vram_str(raw: str) -> float:
+    m = re.search(r'(\d+(?:\.\d+)?)\s*(GB|MB)', str(raw or ""), re.I)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    return round(val if m.group(2).upper() == "GB" else (val / 1024.0), 1)
+
+
 def _detect_macos_gpus(sys_info: Dict[str, str], ram_gb: float) -> List[Dict]:
+    """Locale-independent macOS GPU detection via `system_profiler -xml` + `plistlib`, with text fallback."""
     if sys_info["arch"] == "arm64":
-        hw_out = run_capture(["system_profiler", "SPHardwareDataType"], timeout=10)
         chip = "Apple Silicon"
-        m = re.search(r'Chip:\s*(.+)', hw_out)
-        if m:
-            chip = m.group(1).strip()
+        try:
+            xml_bytes = subprocess.check_output(["system_profiler", "-xml", "SPHardwareDataType"], stderr=subprocess.DEVNULL, timeout=10)
+            plist = plistlib.loads(xml_bytes)
+            for block in plist:
+                for item in block.get("_items") or []:
+                    cand = item.get("chip_type") or item.get("cpu_type")
+                    if cand:
+                        chip = str(cand).strip()
+                        break
+        except Exception:
+            hw_out = run_capture(["system_profiler", "SPHardwareDataType"], timeout=10)
+            m = re.search(r'Chip:\s*(.+)', hw_out)
+            if m:
+                chip = m.group(1).strip()
         return [{"vendor": "apple_silicon", "name": chip, "vram_gb": round(ram_gb * 0.75, 1), "is_discrete": False}]
 
     gpus: List[Dict] = []
+    try:
+        xml_bytes = subprocess.check_output(["system_profiler", "-xml", "SPDisplaysDataType"], stderr=subprocess.DEVNULL, timeout=10)
+        plist = plistlib.loads(xml_bytes)
+        for block in plist:
+            for item in block.get("_items") or []:
+                nm = str(item.get("sppci_model") or item.get("_name") or "").strip()
+                if not nm:
+                    continue
+                vram_raw = item.get("spdisplays_vram") or item.get("spdisplays_vram_shared") or ""
+                _append_macos_gpu(gpus, nm, _parse_macos_vram_str(str(vram_raw)))
+        if gpus:
+            return gpus
+    except Exception:
+        pass
+
+    # Fallback: English text parsing if XML plist failed
     sp_out = run_capture(["system_profiler", "SPDisplaysDataType"], timeout=10)
     cur_name = ""
     cur_vram = 0.0
@@ -1104,6 +1271,12 @@ def run_cmd(cmd: List[str], check: bool = True) -> int:
 
 
 def run_shell(script: str, check: bool = True) -> int:
+    if _NO_REMOTE_INSTALLERS and ("curl " in script or "wget " in script) and ("| sh" in script or "| bash" in script):
+        msg = f"Blocked remote shell installer due to --no-remote-installers: {script}"
+        print(f"  [BLOCKED] {msg}")
+        if check:
+            raise RuntimeError(msg)
+        return 1
     print(f"  $ {script}")
     res = subprocess.run(script, shell=True)
     if check and res.returncode != 0:
@@ -1125,8 +1298,21 @@ def run_capture(cmd: List[str], timeout: int = 10) -> str:
         return ""
 
 
+def prompt_input(prompt: str, default: str = "") -> str:
+    """Safe interactive text prompt that returns `default` immediately when --yes is set (prevents CI hangs)."""
+    if _AUTO_YES:
+        print(f"{prompt} [auto: {default or '(default)'}]")
+        return default
+    ans = input(prompt).strip()
+    return ans if ans else default
+
+
 def prompt_yes_no(prompt: str, default: bool = True) -> bool:
-    """Consistent yes/no prompt accepting y/yes/n/no and Enter for default."""
+    """Consistent yes/no prompt accepting y/yes/n/no and Enter for default (auto-accepts default when --yes is set)."""
+    if _AUTO_YES:
+        ans_label = "Yes" if default else "No"
+        print(f"{prompt} [auto: {ans_label}]")
+        return default
     suffix = " [Y/n]: " if default else " [y/N]: "
     ans = input(f"{prompt}{suffix}").strip().lower()
     if not ans:
@@ -1134,71 +1320,211 @@ def prompt_yes_no(prompt: str, default: bool = True) -> bool:
     return ans in ("y", "yes")
 
 
-def http_get_json(url: str, timeout: int = 20):
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+def _build_http_headers(url: str, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    headers: Dict[str, str] = {"User-Agent": USER_AGENT}
+    if extra:
+        headers.update(extra)
+    # Use GITHUB_TOKEN / GH_TOKEN automatically for GitHub API requests to avoid 60 req/hr anonymous limits
+    if "api.github.com" in url.lower() and "Authorization" not in headers:
+        tok = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+    return headers
+
+
+def _urlopen_with_retry(req_factory, timeout: int = 20, retries: int = 3):
+    """Executes an HTTP request with exponential backoff on transient network/5xx/429 errors."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries):
+        try:
+            return urllib.request.urlopen(req_factory(), timeout=timeout)
+        except urllib.error.HTTPError as e:
+            last_exc = e
+            if e.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
+                time.sleep(1.5 * (2 ** attempt))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionResetError, http.client.HTTPException) as e:
+            last_exc = e
+            if attempt + 1 < retries:
+                time.sleep(1.5 * (2 ** attempt))
+                continue
+            raise
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("HTTP request failed unexpectedly")
+
+
+def http_get_json(url: str, timeout: int = 20, retries: int = 3):
+    headers = _build_http_headers(url, {"Accept": "application/json"})
+    with _urlopen_with_retry(lambda: urllib.request.Request(url, headers=headers), timeout=timeout, retries=retries) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
-def http_get_text(url: str, timeout: int = 15) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+def http_get_text(url: str, timeout: int = 15, retries: int = 3) -> str:
+    headers = _build_http_headers(url)
+    with _urlopen_with_retry(lambda: urllib.request.Request(url, headers=headers), timeout=timeout, retries=retries) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
 
-def download_file_resume(url: str, dest: Path, expected_size: int = 0) -> Path:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    existing = dest.stat().st_size if dest.exists() else 0
-    if expected_size and existing == expected_size:
-        print(f"  Already complete: {dest.name}")
-        return dest
-
-    headers = {"User-Agent": USER_AGENT}
-    mode = "wb"
-    if existing > 0:
-        headers["Range"] = f"bytes={existing}-"
-        mode = "ab"
-        print(f"  Resuming {dest.name} from {existing // (1024*1024)} MB...")
-    else:
-        print(f"  Downloading {dest.name}...")
-
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        resp = urllib.request.urlopen(req, timeout=120)
-    except urllib.error.HTTPError as e:
-        if e.code == 416 and expected_size and existing >= expected_size:
-            return dest
-        if e.code == 416:
-            dest.unlink(missing_ok=True)
-            return download_file_resume(url, dest, expected_size)
-        raise
-
-    with resp, open(dest, mode) as f:
-        cl = resp.headers.get("Content-Length")
-        total = existing + int(cl) if (cl and cl.isdigit() and resp.status == 206) else (int(cl) if (cl and cl.isdigit()) else expected_size)
-        downloaded = existing if resp.status == 206 else 0
-        if resp.status == 200 and mode == "ab":
-            f.seek(0)
-            f.truncate()
-        last_print = 0.0
+def _compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
         while True:
-            chunk = resp.read(1024 * 512)
+            chunk = fh.read(1024 * 1024)
             if not chunk:
                 break
-            f.write(chunk)
-            downloaded += len(chunk)
-            now = time.time()
-            if now - last_print > 0.25:
-                if total:
-                    pct = min(100, int(downloaded * 100 / total))
-                    print(f"\r    {pct:3d}% ({downloaded / (1024**3):.2f} / {total / (1024**3):.2f} GiB)", end="", flush=True)
-                else:
-                    print(f"\r    {downloaded / (1024**2):.1f} MB", end="", flush=True)
-                last_print = now
-        print(f"\r    Done: {dest.name} ({downloaded / (1024**3):.2f} GiB)            ")
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _get_asset_sha256(asset: Dict, all_assets: Optional[List[Dict]] = None) -> str:
+    """Extracts expected SHA256 hex digest from GitHub release asset metadata (`digest`) or a `.sha256` sidecar asset."""
+    digest = str(asset.get("digest") or "").strip().lower()
+    if digest.startswith("sha256:"):
+        cand = digest.split(":", 1)[1].strip()
+        if re.fullmatch(r"[0-9a-f]{64}", cand):
+            return cand
+    if all_assets and asset.get("name"):
+        sidecar_name = f"{asset['name'].lower()}.sha256"
+        sidecar = next(
+            (a for a in all_assets if isinstance(a, dict) and str(a.get("name", "")).lower() == sidecar_name and a.get("browser_download_url")),
+            None,
+        )
+        if sidecar:
+            try:
+                txt = http_get_text(sidecar["browser_download_url"], timeout=10, retries=2)
+                m_hex = re.search(r'\b([0-9a-fA-F]{64})\b', txt)
+                if m_hex:
+                    return m_hex.group(1).lower()
+            except Exception:
+                pass
+    return ""
+
+
+def download_file_resume(
+    url: str,
+    dest: Path,
+    expected_size: int = 0,
+    max_retries: int = 3,
+    expected_sha256: str = "",
+) -> Path:
+    """Downloads a file with HTTP Range resume, mid-stream retry recovery, SHA256 verification, and CI-safe progress."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    expected_sha = (expected_sha256 or "").strip().lower()
+    is_tty = bool(sys.stdout.isatty())
+
+    def _verify_sha(p: Path) -> bool:
+        if not expected_sha:
+            return True
+        actual = _compute_file_sha256(p)
+        if actual == expected_sha:
+            print(f"    SHA256 verified: {actual[:16]}...")
+            return True
+        print(f"    [CHECKSUM MISMATCH] {p.name}: expected {expected_sha[:16]}..., got {actual[:16]}...")
+        return False
+
+    for attempt in range(max_retries):
+        existing = dest.stat().st_size if dest.exists() else 0
+        if expected_size and existing == expected_size:
+            if _verify_sha(dest):
+                print(f"  Already complete: {dest.name}")
+                return dest
+            dest.unlink(missing_ok=True)
+            existing = 0
+        if expected_size and existing > expected_size:
+            print(f"  Resetting corrupted partial file {dest.name} ({existing} > {expected_size} bytes)...")
+            dest.unlink(missing_ok=True)
+            existing = 0
+
+        extra_headers: Dict[str, str] = {}
+        mode = "wb"
+        if existing > 0:
+            extra_headers["Range"] = f"bytes={existing}-"
+            mode = "ab"
+            print(f"  Resuming {dest.name} from {existing // (1024*1024)} MB...")
+        elif attempt == 0:
+            print(f"  Downloading {dest.name}...")
+        else:
+            print(f"  Retrying {dest.name} (attempt {attempt + 1}/{max_retries})...")
+
+        headers = _build_http_headers(url, extra_headers)
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            resp = urllib.request.urlopen(req, timeout=120)
+        except urllib.error.HTTPError as e:
+            if e.code == 416:
+                if expected_size and existing == expected_size and _verify_sha(dest):
+                    return dest
+                dest.unlink(missing_ok=True)
+                continue
+            if e.code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
+                time.sleep(2.0 * (2 ** attempt))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionResetError, http.client.HTTPException):
+            if attempt + 1 < max_retries:
+                time.sleep(2.0 * (2 ** attempt))
+                continue
+            raise
+
+        try:
+            with resp, open(dest, mode) as f:
+                cl = resp.headers.get("Content-Length")
+                total = (
+                    existing + int(cl)
+                    if (cl and cl.isdigit() and resp.status == 206)
+                    else (int(cl) if (cl and cl.isdigit()) else expected_size)
+                )
+                downloaded = existing if resp.status == 206 else 0
+                if resp.status == 200 and mode == "ab":
+                    f.seek(0)
+                    f.truncate()
+                last_print = 0.0
+                next_milestone = 25
+                while True:
+                    chunk = resp.read(1024 * 512)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    now = time.time()
+                    if is_tty:
+                        if now - last_print > 0.25:
+                            if total:
+                                pct = min(100, int(downloaded * 100 / total))
+                                print(f"\r    {pct:3d}% ({downloaded / (1024**3):.2f} / {total / (1024**3):.2f} GiB)", end="", flush=True)
+                            else:
+                                print(f"\r    {downloaded / (1024**2):.1f} MB", end="", flush=True)
+                            last_print = now
+                    elif total:
+                        pct = min(100, int(downloaded * 100 / total))
+                        if pct >= next_milestone and next_milestone < 100:
+                            print(f"    {pct:3d}% ({downloaded / (1024**3):.2f} / {total / (1024**3):.2f} GiB)", flush=True)
+                            next_milestone += 25
+                f.flush()
+            if expected_size and dest.stat().st_size < expected_size:
+                if attempt + 1 < max_retries:
+                    print(f"\n  Connection dropped at {dest.stat().st_size / (1024**3):.2f} GiB — resuming automatically...")
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                raise RuntimeError(
+                    f"Download incomplete for {dest.name}: got {dest.stat().st_size} of {expected_size} bytes."
+                )
+            if not _verify_sha(dest):
+                dest.unlink(missing_ok=True)
+                if attempt + 1 < max_retries:
+                    continue
+                raise RuntimeError(f"SHA256 checksum verification failed for {dest.name}.")
+            prefix = "\r" if is_tty else ""
+            print(f"{prefix}    Done: {dest.name} ({downloaded / (1024**3):.2f} GiB)            ")
+            return dest
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionResetError, http.client.HTTPException):
+            if attempt + 1 < max_retries:
+                print(f"\n  Network hiccup while downloading {dest.name} — resuming automatically...")
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
     return dest
 
 
@@ -1579,10 +1905,10 @@ def _is_safe_remove_path(p: Path) -> bool:
 
 
 def _safe_remove_path(p: Path, require_sudo_if_needed: bool = True) -> bool:
-    """Safely removes a file, symlink, or directory (using sudo on Unix if PermissionError)."""
+    """Safely removes a file, symlink (without following to external target), or directory."""
     if not p.exists() and not p.is_symlink():
         return True
-    if not _is_safe_remove_path(p):
+    if not p.is_symlink() and not _is_safe_remove_path(p):
         print(f"  [SAFETY] Refusing to remove protected path: {p}")
         return False
     try:
@@ -1592,9 +1918,11 @@ def _safe_remove_path(p: Path, require_sudo_if_needed: bool = True) -> bool:
             shutil.rmtree(p)
         return True
     except PermissionError:
-        if require_sudo_if_needed and platform.system().lower() != "windows":
+        if require_sudo_if_needed and not _AUTO_YES and platform.system().lower() != "windows":
+            if p.is_symlink():
+                return run_cmd(["sudo", "rm", "-f", str(p)], check=False) == 0
             return run_cmd(["sudo", "rm", "-rf", str(p)], check=False) == 0
-        print(f"  [WARNING] Permission denied removing {p}")
+        print(f"  [WARNING] Permission denied removing {p}" + (" (skipped in unattended --yes mode)" if _AUTO_YES else ""))
         return False
     except Exception as e:
         print(f"  [WARNING] Could not remove {p}: {e}")
@@ -1626,8 +1954,8 @@ def remove_component_installation(comp_name: str, item: Dict, sys_info: Dict[str
                     if extra not in pkgs and subprocess.run(["pacman", "-Qq", extra], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
                         pkgs.append(extra)
             if not pkgs:
-                fallback = {"llamacpp": "llama-cpp", "ollama": "ollama", "opencode_cli": "opencode", "opencode_desktop": "opencode-desktop"}.get(comp_name, comp_name)
-                pkgs = [fallback]
+                print(f"  [SAFETY] Could not verify owning pacman package for {p}; skipping package removal.")
+                return False
             rc = run_cmd(["sudo", "pacman", "-Rns", "--noconfirm"] + pkgs, check=False)
             if rc != 0:
                 run_cmd(["sudo", "pacman", "-R", "--noconfirm"] + pkgs, check=False)
@@ -1781,6 +2109,9 @@ def cleanup_duplicate_component(name: str, installs: List[Dict], sys_info: Dict[
     print(f"\n  [DUPLICATES DETECTED] Multiple installations of {name}:")
     for idx, item in enumerate(installs, 1):
         print(f"    {idx}) {item['path']}  [{item['source']}]")
+    if _AUTO_YES:
+        print(f"  [auto] Unattended mode: skipping duplicate removal for {name} (run Option 4 interactively to clean up).")
+        return
     ans = input(f"  Keep ONE and clean up duplicates for {name}? Enter number to KEEP (or Enter to skip): ").strip()
     if not ans.isdigit() or not (1 <= int(ans) <= len(installs)):
         return
@@ -1964,6 +2295,7 @@ def configure_ollama_env(
     elif os_name == "windows":
         for k, v in env_vars.items():
             run_cmd(["setx", k, v], check=False)
+        print("  Note: On Windows, open a NEW terminal window (and restart Ollama if running) so updated OLLAMA_* variables take effect.")
 
 
 def install_or_update_ollama(
@@ -2023,12 +2355,13 @@ def install_or_update_ollama(
             elif run_cmd(["brew", "install", "--cask", "ollama"], check=False) != 0:
                 run_cmd(["brew", "install", "ollama"])
         else:
-            tmp_zip = Path(tempfile.gettempdir()) / "Ollama-darwin.zip"
+            stage_dir = get_download_staging_dir() / "installers"
+            tmp_zip = stage_dir / "Ollama-darwin.zip"
             download_file_resume("https://ollama.com/download/Ollama-darwin.zip", tmp_zip)
             if Path("/Applications/Ollama.app").exists():
                 shutil.rmtree("/Applications/Ollama.app", ignore_errors=True)
-            with zipfile.ZipFile(tmp_zip, "r") as zf:
-                zf.extractall("/Applications")
+            _safe_extract_archive(tmp_zip, Path("/Applications"))
+            tmp_zip.unlink(missing_ok=True)
         configure_ollama_env(
             sys_info,
             gpu_vendor,
@@ -2225,7 +2558,7 @@ def install_or_update_llamacpp(
                     print("\n  Select AMD GPU backend for llama-server on Arch/CachyOS:")
                     print(f"    1) ROCm (ggml-hip)      — Best for ROCm-installed / high-memory workloads (up to {t_gib} GiB GTT)")
                     print("    2) Vulkan (ggml-vulkan) — Lighter install, works out of the box on all AMD GPUs/APUs")
-                    b_ch = input(f"  Choose [1/2] (default {default_b}): ").strip() or default_b
+                    b_ch = prompt_input(f"  Choose [1/2] (default {default_b}): ", default=default_b)
                     backend_pkg = "ggml-hip" if b_ch == "1" else "ggml-vulkan"
                 elif _pacman_pkg_available("ggml-vulkan"):
                     backend_pkg = "ggml-vulkan"
@@ -2285,42 +2618,63 @@ def install_or_update_llamacpp(
         raise RuntimeError(f"No matching prebuilt llama.cpp release asset found for {os_name}/{arch}/{gpu_vendor}.")
 
     print(f"  Selected release asset: {asset['name']}")
-    tmp_pkg = Path(tempfile.gettempdir()) / asset["name"]
-    download_file_resume(asset["browser_download_url"], tmp_pkg, asset.get("size", 0))
+    stage_dir = get_download_staging_dir() / "installers"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    tmp_pkg = stage_dir / asset["name"]
+    asset_sha = _get_asset_sha256(asset, assets)
+    download_file_resume(asset["browser_download_url"], tmp_pkg, asset.get("size", 0), expected_sha256=asset_sha)
 
     if os_name == "windows":
         target = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "llama.cpp"
         target.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(tmp_pkg, "r") as zf:
-            zf.extractall(target)
+        _safe_extract_archive(tmp_pkg, target)
+        tmp_pkg.unlink(missing_ok=True)
         if extra_asset and not shutil.which("nvcc"):
             print(f"  Downloading companion CUDA runtime DLLs: {extra_asset['name']}")
-            tmp_extra = Path(tempfile.gettempdir()) / extra_asset["name"]
-            download_file_resume(extra_asset["browser_download_url"], tmp_extra, extra_asset.get("size", 0))
-            with zipfile.ZipFile(tmp_extra, "r") as zf:
-                zf.extractall(target)
+            tmp_extra = stage_dir / extra_asset["name"]
+            extra_sha = _get_asset_sha256(extra_asset, assets)
+            download_file_resume(extra_asset["browser_download_url"], tmp_extra, extra_asset.get("size", 0), expected_sha256=extra_sha)
+            _safe_extract_archive(tmp_extra, target)
+            tmp_extra.unlink(missing_ok=True)
         add_windows_user_path(target)
     else:
-        opt_dir = Path.home() / ".local" / "opt" / "llama.cpp"
-        if opt_dir.exists():
-            shutil.rmtree(opt_dir)
-        opt_dir.mkdir(parents=True, exist_ok=True)
-        if tmp_pkg.name.endswith(".zip"):
-            with zipfile.ZipFile(tmp_pkg, "r") as zf:
-                zf.extractall(opt_dir)
-        else:
-            with tarfile.open(tmp_pkg, "r:*") as tf:
-                tf.extractall(opt_dir)
-        bin_dir = Path.home() / ".local" / "bin"
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        for tool in ("llama-server", "llama-cli"):
-            for exe in opt_dir.rglob(tool):
-                if exe.is_file():
-                    exe.chmod(0o755)
-                    link = bin_dir / tool
-                    link.unlink(missing_ok=True)
-                    link.symlink_to(exe)
-                    break
+        # Atomic staging + rollback so a failed extract never destroys a working llama.cpp install
+        opt_base = Path.home() / ".local" / "opt"
+        opt_base.mkdir(parents=True, exist_ok=True)
+        opt_dir = opt_base / "llama.cpp"
+        opt_new = opt_base / "llama.cpp.new"
+        opt_prev = opt_base / "llama.cpp.prev"
+        if opt_new.exists():
+            shutil.rmtree(opt_new, ignore_errors=True)
+        if opt_prev.exists():
+            shutil.rmtree(opt_prev, ignore_errors=True)
+        try:
+            opt_new.mkdir(parents=True, exist_ok=True)
+            _safe_extract_archive(tmp_pkg, opt_new)
+            if not any(exe.is_file() for exe in opt_new.rglob("llama-server")):
+                raise RuntimeError(f"Extracted archive {asset['name']} did not contain a llama-server binary.")
+            if opt_dir.exists():
+                opt_dir.rename(opt_prev)
+            opt_new.rename(opt_dir)
+            bin_dir = Path.home() / ".local" / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            for tool in ("llama-server", "llama-cli"):
+                for exe in opt_dir.rglob(tool):
+                    if exe.is_file():
+                        exe.chmod(0o755)
+                        link = bin_dir / tool
+                        link.unlink(missing_ok=True)
+                        link.symlink_to(exe)
+                        break
+            if opt_prev.exists():
+                shutil.rmtree(opt_prev, ignore_errors=True)
+            tmp_pkg.unlink(missing_ok=True)
+        except Exception:
+            if opt_new.exists():
+                shutil.rmtree(opt_new, ignore_errors=True)
+            if not opt_dir.exists() and opt_prev.exists():
+                opt_prev.rename(opt_dir)
+            raise
 
 
 def _find_bundled_llama_lib_dir(llama_bin: str) -> Optional[str]:
@@ -3492,6 +3846,7 @@ def get_interactive_opencode_pids() -> Set[int]:
                 stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            wrapper_pids: List[int] = []
             for row in csv.reader(io.StringIO(out)):
                 if len(row) < 2 or not row[1].strip().isdigit():
                     continue
@@ -3499,8 +3854,36 @@ def get_interactive_opencode_pids() -> Set[int]:
                 if pid == SELF_PID:
                     continue
                 img = row[0].strip()
+                img_low = img.lower()
                 if _is_interactive_opencode_argv([img], comm=img):
                     pids.add(pid)
+                elif img_low in ("node.exe", "bun.exe", "electron.exe", "deno.exe"):
+                    wrapper_pids.append(pid)
+            # Only inspect full Windows command lines when Node/Bun/Electron is running (zero idle overhead)
+            if wrapper_pids:
+                ps_cmd = (
+                    'Get-CimInstance Win32_Process -Filter '
+                    '"Name=\\'node.exe\\' OR Name=\\'bun.exe\\' OR Name=\\'electron.exe\\' OR Name=\\'deno.exe\\'" '
+                    '| ForEach-Object {{ "$($_.ProcessId)||$($_.CommandLine)" }}'
+                )
+                ps_out = subprocess.check_output(
+                    ["powershell", "-NoProfile", "-Command", ps_cmd],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                for line in ps_out.splitlines():
+                    if "||" not in line:
+                        continue
+                    pid_s, cmdline = line.split("||", 1)
+                    if not pid_s.strip().isdigit() or not cmdline.strip():
+                        continue
+                    pid = int(pid_s.strip())
+                    if pid == SELF_PID:
+                        continue
+                    if _is_interactive_opencode_argv(cmdline.split()):
+                        pids.add(pid)
         except Exception:
             pass
     return pids
@@ -3703,7 +4086,7 @@ def opencode_reaper_running(sys_info: Dict[str, str]) -> bool:
     elif os_name == "windows":
         out = run_capture([
             "powershell", "-NoProfile", "-Command",
-            "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*unload-on-exit.py*' } | Select-Object -ExpandProperty ProcessId",
+            "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.Name -notlike 'powershell*' -and $_.CommandLine -like '*unload-on-exit.py*' } | Select-Object -ExpandProperty ProcessId",
         ])
         return bool(out.strip())
     return False
@@ -3712,6 +4095,7 @@ def opencode_reaper_running(sys_info: Dict[str, str]) -> bool:
 def stop_and_remove_opencode_reaper(sys_info: Dict[str, str], delete_files: bool = True) -> None:
     """Stops the OpenCode exit auto-unload watcher service/process and optionally removes its files."""
     os_name = sys_info["os"]
+    reaper_pat = str(REAPER_SCRIPT_FILE)
     if os_name == "linux":
         if shutil.which("systemctl"):
             run_cmd(["systemctl", "--user", "disable", "--now", "opencode-model-reaper"], check=False)
@@ -3721,18 +4105,18 @@ def stop_and_remove_opencode_reaper(sys_info: Dict[str, str], delete_files: bool
             if shutil.which("systemctl"):
                 run_cmd(["systemctl", "--user", "daemon-reload"], check=False)
                 run_cmd(["systemctl", "--user", "reset-failed", "opencode-model-reaper"], check=False)
-        run_cmd(["pkill", "-f", "unload-on-exit.py"], check=False)
+        run_cmd(["pkill", "-f", reaper_pat], check=False)
     elif os_name == "darwin":
         plist = Path.home() / "Library" / "LaunchAgents" / "com.opencode.model-reaper.plist"
         if plist.exists():
             run_cmd(["launchctl", "unload", str(plist)], check=False)
             if delete_files:
                 plist.unlink(missing_ok=True)
-        run_cmd(["pkill", "-f", "unload-on-exit.py"], check=False)
+        run_cmd(["pkill", "-f", reaper_pat], check=False)
     elif os_name == "windows":
         run_cmd([
             "powershell", "-NoProfile", "-Command",
-            "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*unload-on-exit.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+            "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.Name -notlike 'powershell*' -and $_.CommandLine -like '*unload-on-exit.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
         ], check=False)
         appdata = os.environ.get("APPDATA", "")
         if delete_files and appdata:
@@ -3750,7 +4134,7 @@ def stop_and_remove_opencode_reaper(sys_info: Dict[str, str], delete_files: bool
 def install_and_start_opencode_reaper(sys_info: Dict[str, str]) -> bool:
     """Installs and starts the lightweight background watcher that unloads models when OpenCode exits."""
     REAPER_SCRIPT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    REAPER_SCRIPT_FILE.write_text(_build_reaper_script_source(), encoding="utf-8")
+    _atomic_write_text(REAPER_SCRIPT_FILE, _build_reaper_script_source())
     try:
         os.chmod(REAPER_SCRIPT_FILE, 0o755)
     except Exception:
@@ -3758,6 +4142,7 @@ def install_and_start_opencode_reaper(sys_info: Dict[str, str]) -> bool:
 
     py_bin = sys.executable or shutil.which("python3") or shutil.which("python") or "/usr/bin/python3"
     os_name = sys_info["os"]
+    reaper_pat = str(REAPER_SCRIPT_FILE)
 
     if os_name == "linux":
         if shutil.which("systemctl"):
@@ -3777,9 +4162,9 @@ def install_and_start_opencode_reaper(sys_info: Dict[str, str]) -> bool:
                 "[Install]\n"
                 "WantedBy=default.target\n"
             )
-            unit_path.write_text(unit_content, encoding="utf-8")
+            _atomic_write_text(unit_path, unit_content)
             # Stop any manually spawned detached instance before systemd takes over
-            run_cmd(["pkill", "-f", "unload-on-exit.py"], check=False)
+            run_cmd(["pkill", "-f", reaper_pat], check=False)
             run_cmd(["systemctl", "--user", "daemon-reload"], check=False)
             run_cmd(["systemctl", "--user", "enable", "--now", "opencode-model-reaper"], check=False)
             run_cmd(["systemctl", "--user", "restart", "opencode-model-reaper"], check=False)
@@ -3788,7 +4173,7 @@ def install_and_start_opencode_reaper(sys_info: Dict[str, str]) -> bool:
                 print("  Auto-unload watcher active (systemd --user: opencode-model-reaper).")
                 return True
         # Fallback: detached background process
-        run_cmd(["pkill", "-f", "unload-on-exit.py"], check=False)
+        run_cmd(["pkill", "-f", reaper_pat], check=False)
         subprocess.Popen(
             [py_bin, str(REAPER_SCRIPT_FILE)],
             stdout=subprocess.DEVNULL,
@@ -3885,7 +4270,7 @@ def install_or_update_opencode_cli(sys_info: Dict[str, str], existing: List[Dict
             return
 
     if os_name == "linux":
-        if family == "arch":
+        if family == "arch" and _pacman_pkg_available("opencode"):
             run_cmd(["sudo", "pacman", "-S", "--needed", "opencode"])
         else:
             if run_shell("curl -fsSL https://opencode.ai/v2/install | bash", check=False) != 0 and shutil.which("npm"):
@@ -3905,12 +4290,13 @@ def install_or_update_opencode_cli(sys_info: Dict[str, str], existing: List[Dict
             asset = next((a for a in rel.get("assets", []) if "windows" in a["name"].lower() and arch_tag in a["name"].lower() and a["name"].endswith(".zip")), None)
             if not asset:
                 raise RuntimeError("Install Node.js or download Windows CLI from https://opencode.ai/download")
-            tmp_zip = Path(tempfile.gettempdir()) / asset["name"]
+            stage_dir = get_download_staging_dir() / "installers"
+            tmp_zip = stage_dir / asset["name"]
             download_file_resume(asset["browser_download_url"], tmp_zip, asset.get("size", 0))
             target_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "OpenCode" / "bin"
             target_dir.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(tmp_zip, "r") as zf:
-                zf.extractall(target_dir)
+            _safe_extract_archive(tmp_zip, target_dir)
+            tmp_zip.unlink(missing_ok=True)
             add_windows_user_path(target_dir)
 
 
@@ -5337,7 +5723,6 @@ def sync_opencode_v2_config(
 
     existing: Dict = {}
     if cfg_path.exists():
-        shutil.copy2(cfg_path, cfg_dir / f"opencode.json.bak.{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}")
         try:
             existing = json.loads(cfg_path.read_text(encoding="utf-8"))
         except Exception:
@@ -5426,7 +5811,9 @@ def sync_opencode_v2_config(
     else:
         cfg.pop("enabled_providers", None)
 
-    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    rendered_cfg = json.dumps(cfg, indent=2) + "\n"
+    _backup_file_with_rotation(cfg_path, new_content=rendered_cfg, keep=5)
+    _atomic_write_text(cfg_path, rendered_cfg)
     print(f"  Updated OpenCode v2 config: {cfg_path}")
     print(f"    Active providers : {', '.join(enabled_list)}")
     print(f"    Default model    : {chosen_provider}/{chosen_model}")
@@ -5434,8 +5821,14 @@ def sync_opencode_v2_config(
         print(f"  [WARNING] llama-server is NOT responding on http://{LLAMA_HOST}:{LLAMA_PORT}/v1 — OpenCode will get ECONNREFUSED until started (run Option 8).")
     elif chosen_provider == "ollama" and not ollama_api_up():
         print(f"  [WARNING] Ollama is NOT responding on http://{OLLAMA_HOST}:{OLLAMA_PORT}/v1 — OpenCode will get ECONNREFUSED until started (run Option 8).")
-    if shutil.which("opencode"):
-        run_cmd(["opencode", "reload"], check=False)
+    oc_bin = shutil.which("opencode")
+    if not oc_bin:
+        for cand in (Path.home() / ".opencode" / "bin" / "opencode", Path.home() / ".npm-global" / "bin" / "opencode", Path.home() / ".local" / "bin" / "opencode"):
+            if cand.exists():
+                oc_bin = str(cand)
+                break
+    if oc_bin:
+        run_cmd([oc_bin, "reload"], check=False)
     return chosen_provider, chosen_model
 
 
@@ -5481,7 +5874,6 @@ def sync_oppi_config(
 
     existing_models: Dict = {}
     if models_path.exists():
-        shutil.copy2(models_path, PI_CONFIG_DIR / f"models.json.bak.{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}")
         try:
             loaded = json.loads(models_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
@@ -5541,7 +5933,9 @@ def sync_oppi_config(
         providers.pop("llama-cpp", None)
 
     cfg["providers"] = providers
-    models_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    rendered_models = json.dumps(cfg, indent=2) + "\n"
+    _backup_file_with_rotation(models_path, new_content=rendered_models, keep=5)
+    _atomic_write_text(models_path, rendered_models)
 
     chosen_provider, chosen_model = _resolve_active_provider_and_model(
         backend, default_provider, ol_models, lc_models, fallback_model
@@ -5568,7 +5962,9 @@ def sync_oppi_config(
     settings["packages"] = pkgs
     settings["defaultProvider"] = pi_provider
     settings["defaultModel"] = chosen_model
-    settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    rendered_settings = json.dumps(settings, indent=2) + "\n"
+    _backup_file_with_rotation(settings_path, new_content=rendered_settings, keep=5)
+    _atomic_write_text(settings_path, rendered_settings)
 
     print(f"  Updated Oppi (Pi) config : {models_path}")
     print(f"    Active providers       : {', '.join(enabled_list)}")
@@ -5581,6 +5977,139 @@ def _yaml_quote(val: str) -> str:
     return f'"{escaped}"'
 
 
+def _merge_dsh_cordis_patch_yaml(existing_text: str, managed_provider_lines: List[str]) -> str:
+    """
+    Merges managed `ollama-local` and `llama-cpp` blocks into an existing ~/.dsh/cordis.patch.yml
+    while preserving all user-defined providers (e.g., `nvidia:`, `openai:`, `anthropic:`) and any
+    other Cordis plugin patches verbatim (stdlib-only, no PyYAML needed).
+    """
+    managed_keys = ("ollama-local", "llama-cpp")
+
+    def _indent_of(line: str) -> int:
+        return len(line) - len(line.lstrip(" "))
+
+    def _build_fresh_block(base_indent: int = 0) -> List[str]:
+        pad = " " * base_indent
+        out = [
+            f"{pad}- id: llm-pi-ai",
+            f"{pad}  config:",
+            f"{pad}    providers:",
+        ]
+        for ml in managed_provider_lines:
+            out.append(f"{pad}      {ml}")
+        return out
+
+    if not existing_text or not existing_text.strip():
+        header = [
+            "# Managed by Local AI Coding Stack Manager (ai_stack_manager.py)",
+            "# Local Ollama and/or llama.cpp providers for DeepSeek Harness (dsh)",
+        ]
+        return "\n".join(header + _build_fresh_block(0)) + "\n"
+
+    raw_lines = existing_text.splitlines()
+    item_start = None
+    item_indent = 0
+    for idx, ln in enumerate(raw_lines):
+        if re.match(r'^\s*-\s+id:\s*["\']?llm-pi-ai["\']?\s*(?:#.*)?$', ln):
+            item_start = idx
+            item_indent = _indent_of(ln)
+            break
+
+    if item_start is None:
+        merged = raw_lines[:]
+        while merged and not merged[-1].strip():
+            merged.pop()
+        if merged:
+            merged.append("")
+        merged.extend(_build_fresh_block(0))
+        return "\n".join(merged) + "\n"
+
+    # Find end of the `- id: llm-pi-ai` list entry
+    item_end = len(raw_lines)
+    for idx in range(item_start + 1, len(raw_lines)):
+        s = raw_lines[idx].strip()
+        if not s or s.startswith("#"):
+            continue
+        ind = _indent_of(raw_lines[idx])
+        if ind < item_indent or (ind == item_indent and s.startswith("-")):
+            item_end = idx
+            break
+
+    # Locate `providers:` inside this `llm-pi-ai` block
+    prov_idx = None
+    prov_indent = 0
+    for idx in range(item_start + 1, item_end):
+        if re.match(r'^\s*providers:\s*(?:#.*)?$', raw_lines[idx]):
+            prov_idx = idx
+            prov_indent = _indent_of(raw_lines[idx])
+            break
+
+    if prov_idx is None:
+        # `llm-pi-ai` block exists without a `providers:` section; append `config.providers` inside it
+        cfg_idx = None
+        cfg_indent = item_indent + 2
+        for idx in range(item_start + 1, item_end):
+            if re.match(r'^\s*config:\s*(?:#.*)?$', raw_lines[idx]):
+                cfg_idx = idx
+                cfg_indent = _indent_of(raw_lines[idx])
+                break
+        if cfg_idx is not None:
+            ins_lines = [f"{' ' * (cfg_indent + 2)}providers:"] + [
+                f"{' ' * (cfg_indent + 4)}{ml}" for ml in managed_provider_lines
+            ]
+            merged = raw_lines[: cfg_idx + 1] + ins_lines + raw_lines[cfg_idx + 1 :]
+        else:
+            ins_lines = [
+                f"{' ' * (item_indent + 2)}config:",
+                f"{' ' * (item_indent + 4)}providers:",
+            ] + [f"{' ' * (item_indent + 6)}{ml}" for ml in managed_provider_lines]
+            merged = raw_lines[:item_end] + ins_lines + raw_lines[item_end:]
+        return "\n".join(merged) + "\n"
+
+    # Determine end of `providers:` mapping
+    prov_end = item_end
+    for idx in range(prov_idx + 1, item_end):
+        s = raw_lines[idx].strip()
+        if not s or s.startswith("#"):
+            continue
+        if _indent_of(raw_lines[idx]) <= prov_indent:
+            prov_end = idx
+            break
+
+    # Detect indentation of direct children under `providers:`
+    child_indent = prov_indent + 2
+    for idx in range(prov_idx + 1, prov_end):
+        s = raw_lines[idx].strip()
+        if not s or s.startswith("#"):
+            continue
+        child_indent = _indent_of(raw_lines[idx])
+        break
+
+    # Keep all non-managed provider blocks verbatim, dropping only stale `ollama-local` / `llama-cpp`
+    preserved_lines: List[str] = []
+    skipping_managed = False
+    for idx in range(prov_idx + 1, prov_end):
+        ln = raw_lines[idx]
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            if not skipping_managed:
+                preserved_lines.append(ln)
+            continue
+        ind = _indent_of(ln)
+        if ind == child_indent:
+            m_key = re.match(r'^\s*["\']?([A-Za-z0-9._-]+)["\']?\s*:', ln)
+            if m_key and m_key.group(1) in managed_keys:
+                skipping_managed = True
+                continue
+            skipping_managed = False
+        if not skipping_managed:
+            preserved_lines.append(ln)
+
+    indented_managed = [f"{' ' * child_indent}{ml}" for ml in managed_provider_lines]
+    merged = raw_lines[: prov_idx + 1] + indented_managed + preserved_lines + raw_lines[prov_end:]
+    return "\n".join(merged) + "\n"
+
+
 def sync_deepseek_harness_config(
     sys_info: Dict[str, str],
     backend: str,
@@ -5588,66 +6117,60 @@ def sync_deepseek_harness_config(
     default_provider: Optional[str] = None,
     fallback_model: str = "qwen2.5-coder:3b",
 ) -> Tuple[str, str]:
-    """Syncs ~/.dsh/cordis.patch.yml (llm-pi-ai local providers) and ~/.dsh/.env for DeepSeek Harness."""
+    """Syncs ~/.dsh/cordis.patch.yml (merging local providers without overwriting custom providers like NVIDIA NIM)."""
     DSH_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     _configure_dsh_local_env(sys_info)
     patch_path = DSH_CONFIG_DIR / "cordis.patch.yml"
-
-    if patch_path.exists():
-        shutil.copy2(patch_path, DSH_CONFIG_DIR / f"cordis.patch.yml.bak.{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}")
 
     out_limit = min(32768, max(4096, ctx_limit // 2))
     ol_models = get_installed_ollama_models() if backend in ("ollama", "both") else []
     lc_models = get_installed_llamacpp_models() if backend in ("llamacpp", "both") else []
 
-    lines: List[str] = [
-        "# Managed by Local AI Coding Stack Manager (ai_stack_manager.py)",
-        "# Local Ollama and/or llama.cpp providers for DeepSeek Harness (dsh)",
-        "- id: llm-pi-ai",
-        "  config:",
-        "    providers:",
-    ]
+    managed_lines: List[str] = []
     enabled_list: List[str] = []
 
     if backend in ("ollama", "both"):
         enabled_list.append("ollama-local")
-        lines += [
-            "      ollama-local:",
-            "        api: openai-completions",
-            f"        baseURL: {_yaml_quote(f'http://{OLLAMA_HOST}:{OLLAMA_PORT}/v1')}",
-            "        apiKeyEnv: OLLAMA_API_KEY",
-            "        models:",
+        managed_lines += [
+            "ollama-local:",
+            "  api: openai-completions",
+            f"  baseURL: {_yaml_quote(f'http://{OLLAMA_HOST}:{OLLAMA_PORT}/v1')}",
+            "  apiKeyEnv: OLLAMA_API_KEY",
+            "  models:",
         ]
         for mid in (ol_models or [fallback_model]):
-            lines += [
-                f"          - id: {_yaml_quote(mid)}",
-                f"            contextWindow: {ctx_limit}",
-                f"            maxTokens: {out_limit}",
+            managed_lines += [
+                f"    - id: {_yaml_quote(mid)}",
+                f"      contextWindow: {ctx_limit}",
+                f"      maxTokens: {out_limit}",
             ]
 
     if backend in ("llamacpp", "both") and (lc_models or backend == "llamacpp"):
         enabled_list.append("llama-cpp")
-        lines += [
-            "      llama-cpp:",
-            "        api: openai-completions",
-            f"        baseURL: {_yaml_quote(f'http://{LLAMA_HOST}:{LLAMA_PORT}/v1')}",
-            "        apiKeyEnv: LLAMACPP_API_KEY",
-            "        models:",
+        managed_lines += [
+            "llama-cpp:",
+            "  api: openai-completions",
+            f"  baseURL: {_yaml_quote(f'http://{LLAMA_HOST}:{LLAMA_PORT}/v1')}",
+            "  apiKeyEnv: LLAMACPP_API_KEY",
+            "  models:",
         ]
         for mid in (lc_models or ["default"]):
-            lines += [
-                f"          - id: {_yaml_quote(mid)}",
-                f"            contextWindow: {ctx_limit}",
-                f"            maxTokens: {out_limit}",
+            managed_lines += [
+                f"    - id: {_yaml_quote(mid)}",
+                f"      contextWindow: {ctx_limit}",
+                f"      maxTokens: {out_limit}",
             ]
 
-    patch_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    existing_text = patch_path.read_text(encoding="utf-8", errors="ignore") if patch_path.exists() else ""
+    rendered_patch = _merge_dsh_cordis_patch_yaml(existing_text, managed_lines)
+    _backup_file_with_rotation(patch_path, new_content=rendered_patch, keep=5)
+    _atomic_write_text(patch_path, rendered_patch)
 
     chosen_provider, chosen_model = _resolve_active_provider_and_model(
         backend, default_provider, ol_models, lc_models, fallback_model
     )
-    print(f"  Updated DeepSeek Harness : {patch_path}")
-    print(f"    Active providers       : {', '.join(enabled_list)}")
+    print(f"  Updated DeepSeek Harness : {patch_path} (preserved custom providers)")
+    print(f"    Local providers synced : {', '.join(enabled_list)}")
     print(f"    Recommended model      : {chosen_provider}/{chosen_model}")
     return chosen_provider, chosen_model
 
@@ -6469,40 +6992,59 @@ def menu_install_stack(
     express_mode: bool = False,
     cli_harnesses: Optional[List[str]] = None,
     cli_ui: Optional[str] = None,
+    cli_backend: Optional[str] = None,
+    cli_ctx: Optional[int] = None,
+    cli_kv: Optional[str] = None,
+    no_models: bool = False,
+    dry_run: bool = False,
+    as_json: bool = False,
 ) -> None:
     hw = hw_profile or detect_hardware_profile(sys_info, ram_gb, gpu_vendor)
     rec = recommend_hardware_defaults(ram_gb, gpu_vendor, hw)
     tier, tier_desc = get_pc_capability_summary(ram_gb, gpu_vendor, hw)
 
-    print("\n" + "=" * 80)
-    print(f"  {ui_bold('Install & Set Up Your Private Local AI Stack')}")
-    print("=" * 80)
-    print(f"  Your PC     : {hw['gpu_label']} | {ram_gb} GiB RAM | {get_free_disk_gb()} GiB free disk")
-    print(f"  PC Rating   : {ui_cyan(tier)} — {tier_desc}")
+    if not as_json:
+        print("\n" + "=" * 80)
+        print(f"  {ui_bold('Install & Set Up Your Private Local AI Stack')}" + (f" {ui_yellow('[DRY RUN]')}" if dry_run else ""))
+        print("=" * 80)
+        print(f"  Your PC     : {hw['gpu_label']} | {ram_gb} GiB RAM | {get_free_disk_gb()} GiB free disk")
+        print(f"  PC Rating   : {ui_cyan(tier)} — {tier_desc}")
 
-    if not check_internet_connection():
+    if not dry_run and not check_internet_connection():
         print(f"\n  {ui_yellow('[OFFLINE WARNING]')} Could not reach github.com / ollama.com.")
         print("  An internet connection is needed to download apps and AI models for the first time.")
         if not prompt_yes_no("  Continue anyway?", default=False):
             return
 
     if not express_mode:
-        print("\n  How would you like to set up?")
-        print(f"    1) {ui_green('Express Setup [Recommended for Beginners]')} — 1-click automatic setup for your PC")
-        print("    2) Custom / Advanced Setup                  — Choose harnesses, GUI/CLI, engines & options manually")
-        print("    0) Back")
-        mode_ch = input("  Choose [1/2/0] (default 1): ").strip() or "1"
-        if mode_ch == "0":
-            return
-        express_mode = (mode_ch == "1")
+        if _AUTO_YES:
+            express_mode = True
+        else:
+            print("\n  How would you like to set up?")
+            print(f"    1) {ui_green('Express Setup [Recommended for Beginners]')} — 1-click automatic setup for your PC")
+            print("    2) Custom / Advanced Setup                  — Choose harnesses, GUI/CLI, engines & options manually")
+            print("    0) Back")
+            mode_ch = input("  Choose [1/2/0] (default 1): ").strip() or "1"
+            if mode_ch == "0":
+                return
+            express_mode = (mode_ch == "1")
 
     if express_mode:
-        harnesses = normalize_harnesses(cli_harnesses) if cli_harnesses else _prompt_select_harnesses(state.get("harnesses", ["opencode"]))
-        backend = "both"
-        default_provider = "ollama"
+        if cli_harnesses:
+            harnesses = normalize_harnesses(cli_harnesses)
+        elif _AUTO_YES or dry_run:
+            harnesses = normalize_harnesses(state.get("harnesses", ["opencode"]))
+        else:
+            harnesses = _prompt_select_harnesses(state.get("harnesses", ["opencode"]))
+
+        backend = cli_backend if cli_backend in ("ollama", "llamacpp", "both") else "both"
+        default_provider = "llama.cpp" if backend == "llamacpp" else "ollama"
         if cli_ui:
             ui = normalize_ui_mode(cli_ui, default="both")
             harness_ui = normalize_harness_ui_map({h: ui for h in harnesses}, fallback_ui=ui)
+        elif _AUTO_YES or dry_run:
+            ui = normalize_ui_mode(state.get("ui", "both"), default="both")
+            harness_ui = normalize_harness_ui_map(state.get("harness_ui"), fallback_ui=ui)
         else:
             print("\n  Interface Mode for selected harness(es):")
             print("    1) Both Desktop GUI + Terminal CLI [Recommended]")
@@ -6511,8 +7053,9 @@ def menu_install_stack(
             ex_ui = input("  Choose [1-3] (default 1 — Both GUI + CLI): ").strip() or "1"
             ui = {"1": "both", "2": "cli", "3": "gui"}.get(ex_ui, "both")
             harness_ui = normalize_harness_ui_map({h: ui for h in harnesses}, fallback_ui=ui)
-        ctx_size = rec["ctx_size"]
-        kv_type = rec["kv_type"]
+
+        ctx_size = cli_ctx if (cli_ctx and cli_ctx >= 2048) else rec["ctx_size"]
+        kv_type = cli_kv if cli_kv in ("q8_0", "f16", "q4_0") else rec["kv_type"]
         local_only = False
         auto_unload = True
         ollama_keep_alive = state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE)
@@ -6525,12 +7068,54 @@ def menu_install_stack(
             f"{HARNESS_LABELS[h].split(' (')[0]} [{UI_MODE_LABELS[harness_ui[h]]}]" for h in harnesses
         )
 
+        if dry_run:
+            plan = {
+                "dry_run": True,
+                "os": sys_info,
+                "ram_gb": ram_gb,
+                "free_disk_gb": get_free_disk_gb(),
+                "hardware": {
+                    "gpu_vendor": gpu_vendor,
+                    "gpu_label": hw["gpu_label"],
+                    "vram_gb": hw["vram_gb"],
+                    "is_unified": hw["is_unified"],
+                    "accel_backend": hw["accel_backend"],
+                    "physical_cores": hw["physical_cores"],
+                    "cpu_threads": hw["cpu_threads"],
+                    "rating": tier,
+                },
+                "plan": {
+                    "harnesses": harnesses,
+                    "ui": ui,
+                    "harness_ui": {h: harness_ui[h] for h in harnesses},
+                    "backend": backend,
+                    "default_provider": default_provider,
+                    "ctx_size": ctx_size,
+                    "kv_type": kv_type,
+                    "auto_unload_on_exit": auto_unload,
+                    "recommended_pack": None if no_models else rec_pack_label,
+                    "models": [] if no_models else [x["ollama"] or x["alias"] for x in rec_pack_items],
+                },
+            }
+            if as_json:
+                print(json.dumps(plan, indent=2))
+            else:
+                print(f"\n  {ui_bold('Dry-Run Execution Plan (No changes made):')}")
+                print(f"    • Coding Harness(es): {harness_summary}")
+                print(f"    • AI Engine(s)      : {backend} (default: {default_provider})")
+                print(f"    • Memory Settings   : {ctx_size:,} tokens, {kv_type} KV cache, Auto-Unload={'on' if auto_unload else 'off'}")
+                print(f"    • Starter AI Models : {'Skipped (--no-models)' if no_models else f'{rec_pack_label} ({rec_model_names})'}")
+                print(f"    • Staging Dir       : {get_download_staging_dir()}")
+                print(f"    • Shared GGUF Dir   : {get_llama_models_dir()}")
+            return
+
         print(f"\n  {ui_bold('Express Setup Plan (Tailored to Your PC):')}")
         print(f"    • Coding Harness(es): {harness_summary}")
-        print("    • AI Engines        : Ollama + llama.cpp (shares model files once — 0 duplicates)")
+        print(f"    • AI Engine(s)      : {backend} (shares model files once — 0 duplicates)")
         print(f"    • Memory Settings   : {ctx_size:,} token memory, {kv_type} cache, Auto-Unload on harness exit")
-        print(f"    • Starter AI Models : {rec_pack_label}")
-        print(f"                          ({rec_model_names})")
+        print(f"    • Starter AI Models : {'Skipped (--no-models)' if no_models else rec_pack_label}")
+        if not no_models:
+            print(f"                          ({rec_model_names})")
         if sys_info["os"] == "linux" and gpu_vendor == "amd" and ram_gb >= 16 and hw.get("is_unified", False):
             t_gib = get_amd_ttm_target_gib(ram_gb)
             print(f"    • AMD GPU Memory    : Optional Linux unified memory unlock (up to {t_gib} GiB)")
@@ -6539,12 +7124,15 @@ def menu_install_stack(
             print("  Setup cancelled.")
             return
 
-        download_rec_pack = prompt_yes_no(
-            f"  Download the recommended AI model pack now ({rec_model_names})?",
-            default=True,
-        )
-        if download_rec_pack and not check_disk_space_for_pack(rec_pack_label):
+        if no_models:
             download_rec_pack = False
+        else:
+            download_rec_pack = prompt_yes_no(
+                f"  Download the recommended AI model pack now ({rec_model_names})?",
+                default=True,
+            )
+            if download_rec_pack and not check_disk_space_for_pack(rec_pack_label):
+                download_rec_pack = False
         selected_pack_items = rec_pack_items if download_rec_pack else []
     else:
         harnesses = normalize_harnesses(cli_harnesses) if cli_harnesses else _prompt_select_harnesses(state.get("harnesses", ["opencode"]))
@@ -7406,6 +7994,8 @@ def remove_opencode_configs_and_cache(
         if d.exists():
             print(f"  Deleting {d} ({_format_bytes(_dir_size_bytes(d))})...")
             _safe_remove_path(d)
+    if STATE_FILE.exists():
+        STATE_FILE.unlink(missing_ok=True)
     # Reset in-memory state to hardware-matched clean defaults (do not recreate .stack_manager.json)
     state.clear()
     state.update({
@@ -7741,6 +8331,185 @@ def menu_uninstall_stack(
             menu_remove_specific_models(sys_info, gpu_vendor, state, hw_profile=hw_profile)
 
 
+def _build_status_payload(
+    sys_info: Dict[str, str],
+    ram_gb: float,
+    gpu_vendor: str,
+    hw_profile: Dict,
+    hw_rec: Dict,
+    installs: Dict[str, List[Dict]],
+    state: Dict,
+) -> Dict:
+    """Builds a structured, sanitized status & hardware snapshot (no secrets/API keys)."""
+    tier, tier_desc = get_pc_capability_summary(ram_gb, gpu_vendor, hw_profile)
+    ol_up = ollama_api_up()
+    lc_up = llama_server_up()
+    reaper_up = opencode_reaper_running(sys_info)
+    loaded_ol = [m.get("name", "") for m in get_loaded_ollama_models() if m.get("name")] if ol_up else []
+    loaded_lc = get_loaded_llamacpp_models() if lc_up else []
+
+    def _inst_summary(key: str) -> List[Dict[str, str]]:
+        return [{"path": str(x["path"]), "source": str(x["source"])} for x in installs.get(key, [])]
+
+    return {
+        "app_version": APP_VERSION,
+        "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+        "system": dict(sys_info),
+        "hardware": {
+            "ram_gb": ram_gb,
+            "free_disk_gb": get_free_disk_gb(),
+            "gpu_vendor": gpu_vendor,
+            "gpu_name": hw_profile.get("gpu_name", ""),
+            "gpu_label": hw_profile.get("gpu_label", ""),
+            "gpu_count": hw_profile.get("gpu_count", 0),
+            "all_gpus": hw_profile.get("all_gpus", []),
+            "vram_gb": hw_profile.get("vram_gb", 0.0),
+            "is_unified": hw_profile.get("is_unified", False),
+            "physical_cores": hw_profile.get("physical_cores", 0),
+            "cpu_threads": hw_profile.get("cpu_threads", 0),
+            "accel_backend": hw_profile.get("accel_backend", ""),
+            "has_cuda": hw_profile.get("has_cuda", False),
+            "cuda_version": list(hw_profile["cuda_version"]) if hw_profile.get("cuda_version") else None,
+            "has_rocm": hw_profile.get("has_rocm", False),
+            "has_sycl": hw_profile.get("has_sycl", False),
+            "has_vulkan": hw_profile.get("has_vulkan", False),
+            "has_metal": hw_profile.get("has_metal", False),
+            "driver_warning": hw_profile.get("driver_warning", ""),
+            "rating": tier,
+            "rating_description": tier_desc,
+        },
+        "recommended_defaults": {
+            "ctx_size": hw_rec["ctx_size"],
+            "safe_ctx_size": hw_rec["safe_ctx_size"],
+            "kv_type": hw_rec["kv_type"],
+            "flash_attn": hw_rec["flash_attn"],
+        },
+        "state": {
+            "experience_mode": state.get("experience_mode", "standard"),
+            "backend": state.get("backend", "both"),
+            "default_provider": state.get("default_provider", "ollama"),
+            "harnesses": state.get("harnesses", ["opencode"]),
+            "ui": state.get("ui", "both"),
+            "harness_ui": state.get("harness_ui", {}),
+            "ctx_size": state.get("ctx_size", hw_rec["ctx_size"]),
+            "kv_type": state.get("kv_type", hw_rec["kv_type"]),
+            "local_only": state.get("local_only", False),
+            "auto_unload_on_exit": state.get("auto_unload_on_exit", True),
+            "ollama_keep_alive": state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE),
+        },
+        "components": {k: _inst_summary(k) for k in installs},
+        "services": {
+            "ollama_running": ol_up,
+            "llama_server_running": lc_up,
+            "llama_server_rss_mib": round(_get_llama_server_total_rss_mib(), 1),
+            "auto_unload_active": reaper_up,
+            "loaded_ollama_models": loaded_ol,
+            "loaded_llamacpp_models": loaded_lc,
+        },
+        "configs": {
+            "opencode_json_exists": (OPENCODE_CONFIG_DIR / "opencode.json").exists(),
+            "oppi_models_json_exists": (PI_CONFIG_DIR / "models.json").exists(),
+            "oppi_extension_configured": is_oppi_extension_configured(),
+            "deepseek_patch_exists": (DSH_CONFIG_DIR / "cordis.patch.yml").exists(),
+            "llama_models_dir": str(get_llama_models_dir()),
+            "download_staging_dir": str(get_download_staging_dir()),
+        },
+    }
+
+
+def export_diagnostics_report(
+    sys_info: Dict[str, str],
+    ram_gb: float,
+    gpu_vendor: str,
+    hw_profile: Dict,
+    hw_rec: Dict,
+    installs: Dict[str, List[Dict]],
+    state: Dict,
+    dest_path: Optional[Path] = None,
+) -> Path:
+    """Exports a sanitized JSON diagnostics report for support/troubleshooting (contains zero secrets)."""
+    payload = _build_status_payload(sys_info, ram_gb, gpu_vendor, hw_profile, hw_rec, installs, state)
+    if dest_path is None:
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        dest_path = OPENCODE_CONFIG_DIR / f"diagnostics-report-{ts}.json"
+    _atomic_write_text(dest_path, json.dumps(payload, indent=2) + "\n")
+    return dest_path
+
+
+def menu_switch_experience_mode(state: Dict) -> str:
+    """Lets any user switch between Beginner, Standard (Developer), and Expert views at any time."""
+    cur = normalize_experience_mode(state.get("experience_mode", "standard"))
+    print("\n" + "=" * 78)
+    print(f"  {ui_bold('Choose Interface Expertise Level')} (Current: {ui_cyan(EXPERIENCE_MODE_LABELS[cur])})")
+    print("=" * 78)
+    print(f"  1) {ui_green('Beginner')} — Calm, jargon-free dashboard with 6 simple everyday actions")
+    print(f"  2) {ui_cyan('Standard')} — Balanced developer dashboard with all 9 tools (Default)")
+    print(f"  3) {ui_yellow('Expert')}   — Full telemetry (binary paths, multi-GPU list, RSS MiB, config paths & report export)")
+    print("  0) Keep current")
+    ch = input("  Choose [1-3, 0]: ").strip()
+    mapping = {"1": "beginner", "2": "standard", "3": "expert"}
+    if ch in mapping:
+        state["experience_mode"] = mapping[ch]
+        save_state(state)
+        print(f"  Switched interface mode to: {EXPERIENCE_MODE_LABELS[mapping[ch]]}")
+        return mapping[ch]
+    return cur
+
+
+def run_unattended_stack_update(
+    sys_info: Dict[str, str],
+    gpu_vendor: str,
+    state: Dict,
+    hw_profile: Dict,
+    hw_rec: Dict,
+) -> None:
+    """Updates all installed engines and harnesses in-place and resyncs configs (used by `--update`)."""
+    installs = detect_component_installs(sys_info)
+    backend = state.get("backend", "both")
+    ctx_size = state.get("ctx_size", hw_rec["ctx_size"])
+    kv_type = state.get("kv_type", hw_rec["kv_type"])
+    default_provider = state.get("default_provider", "ollama")
+    ollama_keep_alive = state.get("ollama_keep_alive", DEFAULT_OLLAMA_KEEP_ALIVE)
+
+    if installs["ollama"] or backend in ("ollama", "both"):
+        install_or_update_ollama(
+            sys_info, gpu_vendor, installs["ollama"],
+            ctx_size=ctx_size, kv_type=kv_type, keep_alive=ollama_keep_alive, hw_profile=hw_profile,
+        )
+    if installs["llamacpp"] or backend in ("llamacpp", "both"):
+        install_or_update_llamacpp(sys_info, gpu_vendor, installs["llamacpp"], hw_profile=hw_profile)
+        sync_shared_models_between_engines(backend)
+        if backend in ("llamacpp", "both"):
+            configure_and_start_llama_server(
+                sys_info, detect_component_installs(sys_info)["llamacpp"],
+                ctx_size=ctx_size, kv_type=kv_type, gpu_vendor=gpu_vendor, hw_profile=hw_profile,
+            )
+    if installs["opencode_cli"]:
+        install_or_update_opencode_cli(sys_info, installs["opencode_cli"])
+    if installs["opencode_desktop"]:
+        install_or_update_opencode_desktop(sys_info, installs["opencode_desktop"])
+    if installs["oppi"]:
+        install_or_update_oppi(sys_info, installs["oppi"])
+    if installs["oppi_desktop"]:
+        install_or_update_oppi_desktop(sys_info, installs["oppi_desktop"])
+    if installs["deepseek_harness"]:
+        install_or_update_deepseek_harness(sys_info, installs["deepseek_harness"])
+    if installs["deepseek_desktop"]:
+        install_or_update_deepseek_desktop(sys_info, installs["deepseek_desktop"])
+    sync_all_harness_configs(
+        sys_info,
+        state,
+        backend=backend,
+        ctx_limit=ctx_size,
+        local_only=state.get("local_only", False),
+        default_provider=default_provider,
+        fallback_model=hw_rec["default_fallback_model"],
+    )
+    if state.get("auto_unload_on_exit", True):
+        install_and_start_opencode_reaper(sys_info)
+    print("\nAll installed stack components updated and synced!")
+
+
 # ==============================================================================
 # CLI Argument Parsing & Main Loop
 # ==============================================================================
@@ -7751,6 +8520,13 @@ def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         description="User-friendly, hardware-adaptive Local AI Coding Stack Manager (OpenCode, Oppi & DeepSeek Harness + Ollama / llama.cpp).",
     )
     parser.add_argument("--version", action="version", version=f"AI Coding Stack Manager {APP_VERSION}")
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="",
+        choices=["beginner", "standard", "expert"],
+        help="Set interactive dashboard expertise level: beginner, standard, or expert",
+    )
     parser.add_argument("--express", action="store_true", help="Jump straight into 1-Click Express Setup (recommended for beginners)")
     parser.add_argument(
         "--harnesses",
@@ -7764,10 +8540,39 @@ def parse_cli_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default="",
         help="Interface mode for selected harnesses: both (GUI + CLI), gui (Desktop App only), or cli (Terminal only)",
     )
-    parser.add_argument("--status", action="store_true", help="Print a quick plain-English hardware & AI stack status summary and exit")
+    parser.add_argument(
+        "--backend",
+        type=str,
+        default="",
+        choices=["ollama", "llamacpp", "both"],
+        help="Engine backend override for Express/automated setup: ollama, llamacpp, or both",
+    )
+    parser.add_argument("--ctx", type=int, default=0, help="Context length override in tokens (e.g. 32768, 65536)")
+    parser.add_argument("--kv", type=str, default="", choices=["q8_0", "f16", "q4_0"], help="KV cache type override (q8_0, f16, q4_0)")
+    parser.add_argument("--no-models", action="store_true", help="Skip downloading starter AI models during Express setup")
+    parser.add_argument(
+        "--no-remote-installers",
+        action="store_true",
+        help="Block remote `curl | sh` installer scripts (use native package managers / verified archives only)",
+    )
+    parser.add_argument("-y", "--yes", action="store_true", help="Non-interactive mode: auto-accept default confirmations")
+    parser.add_argument("--dry-run", action="store_true", help="Preview detected hardware & setup plan without modifying anything")
+    parser.add_argument("--status", action="store_true", help="Print a quick hardware & AI stack status summary and exit")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output for --status or --dry-run")
+    parser.add_argument("--sync", action="store_true", help="Re-link shared models & resync all harness configs and exit")
+    parser.add_argument("--unload", action="store_true", help="Unload all loaded models from GPU/RAM immediately and exit")
+    parser.add_argument("--update", action="store_true", help="Update all installed components in-place and exit")
     parser.add_argument("--doctor", action="store_true", help="Run connection diagnostics & automatic repair immediately")
     parser.add_argument("--start", action="store_true", help="Start configured AI engines and exit")
     parser.add_argument("--stop", action="store_true", help="Stop running AI engines to free memory and exit")
+    parser.add_argument(
+        "--export-report",
+        nargs="?",
+        const="__AUTO__",
+        default="",
+        metavar="PATH",
+        help="Export a sanitized JSON diagnostics report for support/debugging and exit",
+    )
     return parser.parse_args(argv)
 
 
@@ -7779,7 +8584,12 @@ def _print_quick_status(
     hw_rec: Dict,
     installs: Dict[str, List[Dict]],
     state: Dict,
+    as_json: bool = False,
 ) -> None:
+    if as_json:
+        payload = _build_status_payload(sys_info, ram_gb, gpu_vendor, hw_profile, hw_rec, installs, state)
+        print(json.dumps(payload, indent=2))
+        return
     tier, tier_desc = get_pc_capability_summary(ram_gb, gpu_vendor, hw_profile)
     ol_up = ollama_api_up()
     lc_up = llama_server_up()
@@ -7804,19 +8614,35 @@ def _print_quick_status(
 
 
 def main(argv: Optional[List[str]] = None) -> None:
+    global _AUTO_YES, _NO_REMOTE_INSTALLERS
     args = parse_cli_args(argv)
+    _AUTO_YES = bool(args.yes)
+    _NO_REMOTE_INSTALLERS = bool(args.no_remote_installers)
     sys_info = detect_os()
     ram_gb = get_ram_gb()
     gpu_vendor = detect_gpu_vendor(sys_info)
     hw_profile = detect_hardware_profile(sys_info, ram_gb, gpu_vendor)
     hw_rec = recommend_hardware_defaults(ram_gb, gpu_vendor, hw_profile)
     state = load_state(default_ctx=hw_rec["ctx_size"], default_kv=hw_rec["kv_type"])
+    if args.mode:
+        state["experience_mode"] = normalize_experience_mode(args.mode)
+        if STATE_FILE.exists():
+            save_state(state)
     cli_harnesses = normalize_harnesses(args.harnesses) if args.harnesses else None
     cli_ui = normalize_ui_mode(args.ui) if args.ui else None
+    cli_backend = args.backend or None
+    cli_ctx = args.ctx if args.ctx >= 2048 else None
+    cli_kv = args.kv or None
 
     if args.status:
         installs = detect_component_installs(sys_info)
-        _print_quick_status(sys_info, ram_gb, gpu_vendor, hw_profile, hw_rec, installs, state)
+        _print_quick_status(sys_info, ram_gb, gpu_vendor, hw_profile, hw_rec, installs, state, as_json=args.json)
+        return
+    if args.export_report:
+        installs = detect_component_installs(sys_info)
+        dest = None if args.export_report == "__AUTO__" else Path(args.export_report).expanduser()
+        out_p = export_diagnostics_report(sys_info, ram_gb, gpu_vendor, hw_profile, hw_rec, installs, state, dest_path=dest)
+        print(f"Diagnostics report written to: {out_p}")
         return
     if args.start:
         installs = detect_component_installs(sys_info)
@@ -7837,14 +8663,44 @@ def main(argv: Optional[List[str]] = None) -> None:
         stop_ollama(sys_info)
         print("AI engines stopped.")
         return
+    if args.unload:
+        installs = detect_component_installs(sys_info)
+        unload_all_loaded_models(sys_info, gpu_vendor, installs, state, hw_profile=hw_profile)
+        return
+    if args.sync:
+        installs = detect_component_installs(sys_info)
+        backend = state.get("backend", "both")
+        if backend in ("ollama", "both") and installs["ollama"] and not ollama_api_up():
+            ensure_ollama_running(sys_info)
+        sync_shared_models_between_engines(backend)
+        if backend in ("llamacpp", "both") and installs["llamacpp"]:
+            configure_and_start_llama_server(
+                sys_info, installs["llamacpp"],
+                ctx_size=state.get("ctx_size", hw_rec["ctx_size"]),
+                kv_type=state.get("kv_type", hw_rec["kv_type"]),
+                gpu_vendor=gpu_vendor, hw_profile=hw_profile,
+            )
+        sync_all_harness_configs(
+            sys_info, state, backend=backend,
+            ctx_limit=state.get("ctx_size", hw_rec["ctx_size"]),
+            local_only=state.get("local_only", False),
+            default_provider=state.get("default_provider", "ollama"),
+            fallback_model=hw_rec["default_fallback_model"],
+        )
+        return
+    if args.update:
+        run_unattended_stack_update(sys_info, gpu_vendor, state, hw_profile, hw_rec)
+        return
     if args.doctor:
         installs = detect_component_installs(sys_info)
         diagnose_and_repair_connection(sys_info, gpu_vendor, installs, state, hw_profile=hw_profile)
         return
-    if args.express:
+    if args.express or args.dry_run:
         menu_install_stack(
             sys_info, ram_gb, gpu_vendor, state,
             hw_profile=hw_profile, express_mode=True, cli_harnesses=cli_harnesses, cli_ui=cli_ui,
+            cli_backend=cli_backend, cli_ctx=cli_ctx, cli_kv=cli_kv,
+            no_models=args.no_models, dry_run=args.dry_run, as_json=args.json,
         )
         return
 
@@ -7856,6 +8712,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     while True:
         installs = detect_component_installs(sys_info)
         disk_gb = get_free_disk_gb()
+        exp_mode = normalize_experience_mode(state.get("experience_mode", "standard"))
         ttm_pages = get_current_ttm_pages()
         ttm_pool_pages = get_current_ttm_pool_pages()
         ttm_str = ""
@@ -7888,6 +8745,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             if not lst:
                 return ui_dim("Not installed")
             dup_tag = ui_yellow(f" [DUPLICATES: {len(lst)}!]") if len(lst) > 1 else ""
+            if exp_mode == "beginner":
+                return f"{ui_green('Installed')}{dup_tag}"
             ver = (
                 f"Installed ({lst[0]['source']})"
                 if key in ("opencode_desktop", "oppi_desktop", "deepseek_desktop")
@@ -7896,6 +8755,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             if key == "oppi":
                 oppi_tag = " + HF Oppi" if is_oppi_extension_configured() else " (Oppi not synced)"
                 ver = f"{ver}{oppi_tag}"
+            if exp_mode == "expert":
+                ver = f"{ver} [{lst[0]['source']}: {lst[0]['path']}]"
             return f"{ver}{dup_tag}"
 
         ol_up = ollama_api_up()
@@ -7949,47 +8810,90 @@ def main(argv: Optional[List[str]] = None) -> None:
 
         ol_state = ui_green("Running") if ol_up else (ui_yellow("Stopped") if installs["ollama"] else ui_dim("Off"))
         lc_state = ui_green("Running") if lc_up else (ui_yellow("Stopped") if installs["llamacpp"] else ui_dim("Off"))
+        mode_badge = {"beginner": ui_green("Beginner"), "standard": ui_cyan("Standard"), "expert": ui_yellow("Expert")}[exp_mode]
 
         print("\n" + "=" * 80)
-        print(f"  {ui_bold('Local AI Coding Stack Manager')} {ui_dim(f'v{APP_VERSION} • OpenCode / Oppi / DeepSeek (GUI+CLI) + Ollama / llama.cpp')}")
+        print(f"  {ui_bold('Local AI Coding Stack Manager')} {ui_dim(f'v{APP_VERSION}')}  [{mode_badge} View — press 'm' to switch]")
         print("=" * 80)
         print(f"  Status   : {overall_status}")
         print(f"  Your PC  : {sys_info['os']} ({sys_info['distro']}, {sys_info['arch']}) | {hw_profile['gpu_label']}")
-        print(f"  Specs    : {ram_gb} GiB RAM | {hw_profile['physical_cores']}C/{hw_profile['cpu_threads']}T CPU | {disk_gb} GiB free{ttm_str}")
-        print(f"  Rating   : {ui_cyan(tier)} — {tier_desc}")
+        if exp_mode == "beginner":
+            print(f"  Rating   : {ui_cyan(tier)} — {tier_desc}")
+            print(f"  Storage  : {disk_gb} GiB free disk space")
+        else:
+            print(f"  Specs    : {ram_gb} GiB RAM | {hw_profile['physical_cores']}C/{hw_profile['cpu_threads']}T CPU | {disk_gb} GiB free{ttm_str}")
+            print(f"  Rating   : {ui_cyan(tier)} — {tier_desc}")
         if hw_profile.get("driver_warning"):
             print(f"  {ui_yellow('[DRIVER]')} : {hw_profile['driver_warning']}")
         if hw_changed:
             print(f"  {ui_yellow('[NOTICE]')} : Hardware change detected since last setup — use Option #7 to re-tune defaults.")
         print("-" * 80)
-        print(f"  OpenCode : CLI: {fmt_inst('opencode_cli', 'opencode')} | Desktop App: {fmt_inst('opencode_desktop', 'opencode-desktop')}")
-        print(f"  Oppi (Pi): CLI: {fmt_inst('oppi', 'pi')} | Desktop App (pi-gui): {fmt_inst('oppi_desktop', 'pi-gui')}")
-        print(f"  DeepSeek : CLI: {fmt_inst('deepseek_harness', 'dsh')} | Desktop App: {fmt_inst('deepseek_desktop', 'deepseek-harness-desktop')}")
-        print(f"  Ollama   : {fmt_inst('ollama', 'ollama')} ({ol_state} :{OLLAMA_PORT}{ol_warn})")
-        print(f"  llama.cpp: {fmt_inst('llamacpp', 'llama-server')} ({lc_state} :{LLAMA_PORT}{lc_warn})")
-        print(f"  Settings : Engine={cur_backend} (default: {state.get('default_provider', 'ollama')}) | Memory={state.get('ctx_size', hw_rec['ctx_size']):,} tokens ({state.get('kv_type', hw_rec['kv_type'])})")
-        print(f"  Cleanup  : Auto-Unload {reaper_str}")
-        print("-" * 80)
-        print(f"  {ui_bold('1)')} Quick Setup / Install AI Stack          {ui_dim('(OpenCode, Oppi & DeepSeek — GUI + CLI)')}")
-        print(f"  {ui_bold('2)')} Check for Updates / Add a Harness       {ui_dim('(Update or add any GUI/CLI harness/engine)')}")
-        print(f"  {ui_bold('3)')} Download More AI Models                 {ui_dim('(Free local models matched to your PC)')}")
-        print(f"  {ui_bold('4)')} Clean Up Duplicates & Free Disk Space   {ui_dim('(Remove duplicate installs/temp files)')}")
-        print(f"  {ui_bold('5)')} Refresh & Sync Models with Harnesses    {ui_dim('(Sync OpenCode, Oppi & DeepSeek configs)')}")
-        print(f"  {ui_bold('6)')} Start / Stop Engines & Free Memory      {ui_dim('(Switch engines, unload RAM/VRAM now)')}")
-        if is_linux_amd_unified:
-            ttm_opt_desc = f"(Up to {target_gib_hint} GiB TTM + 4 GiB pool cap)"
-            print(f"  {ui_bold('7)')} PC Hardware & AMD Unified Memory        {ui_dim(ttm_opt_desc)}")
+        if exp_mode == "beginner":
+            apps_ready = ", ".join(ready_cmds) if ready_cmds else ui_dim("None installed yet")
+            engines_ready = "Running" if (ol_up or lc_up) else ("Stopped (press 8 to start)" if has_any_engine else "Not installed yet")
+            print(f"  AI Apps  : {apps_ready}")
+            print(f"  AI Engine: {ui_green(engines_ready) if (ol_up or lc_up) else ui_yellow(engines_ready)}")
+            print(f"  Cleanup  : Auto-Unload {reaper_str}")
+            print("-" * 80)
+            print(f"  {ui_bold('1)')} Quick Setup / Install AI Stack          {ui_dim('(Best for first-time setup — 1-Click Express)')}")
+            print(f"  {ui_bold('2)')} Check for Updates / Add Another AI App  {ui_dim('(Keep your AI apps & models fresh)')}")
+            print(f"  {ui_bold('3)')} Download More Free AI Models            {ui_dim('(Add smarter or faster local AI models)')}")
+            print(f"  {ui_bold('6)')} Start / Stop AI & Free PC Memory        {ui_dim('(Unload models or pause AI engines)')}")
+            print(f"  {ui_bold('8)')} Fix Problems Automatically              {ui_dim('(One-click health check & auto-repair)')}")
+            print(f"  {ui_bold('9)')} Uninstall / Remove AI Stack             {ui_dim('(Cleanly remove apps or models)')}")
+            print(f"  {ui_bold('h)')} Beginner’s Guide & Glossary             {ui_dim('(Plain-English overview & tips)')}")
+            print(f"  {ui_bold('m)')} Switch View (Beginner/Standard/Expert)  {ui_dim('(Show more controls & hardware details)')}")
+            print(f"  {ui_bold('0)')} Exit")
         else:
-            accel_opt_desc = f"({hw_profile['accel_backend']} acceleration & defaults)"
-            print(f"  {ui_bold('7)')} PC Hardware Info & Auto-Tuning          {ui_dim(accel_opt_desc)}")
-        print(f"  {ui_bold('8)')} Fix Connection Issues (Auto-Repair)     {ui_dim('(One-click test & fix for all harnesses)')}")
-        print(f"  {ui_bold('9)')} Uninstall / Remove AI Stack             {ui_dim('(Remove everything or specific items)')}")
-        print(f"  {ui_bold('h)')} Beginner’s Guide & Plain-English Help   {ui_dim('(New to local AI? Start here!)')}")
-        print(f"  {ui_bold('0)')} Exit")
+            print(f"  OpenCode : CLI: {fmt_inst('opencode_cli', 'opencode')} | Desktop App: {fmt_inst('opencode_desktop', 'opencode-desktop')}")
+            print(f"  Oppi (Pi): CLI: {fmt_inst('oppi', 'pi')} | Desktop App (pi-gui): {fmt_inst('oppi_desktop', 'pi-gui')}")
+            print(f"  DeepSeek : CLI: {fmt_inst('deepseek_harness', 'dsh')} | Desktop App: {fmt_inst('deepseek_desktop', 'deepseek-harness-desktop')}")
+            print(f"  Ollama   : {fmt_inst('ollama', 'ollama')} ({ol_state} :{OLLAMA_PORT}{ol_warn})")
+            print(f"  llama.cpp: {fmt_inst('llamacpp', 'llama-server')} ({lc_state} :{LLAMA_PORT}{lc_warn})")
+            print(f"  Settings : Engine={cur_backend} (default: {state.get('default_provider', 'ollama')}) | Memory={state.get('ctx_size', hw_rec['ctx_size']):,} tokens ({state.get('kv_type', hw_rec['kv_type'])})")
+            print(f"  Cleanup  : Auto-Unload {reaper_str}")
+            if exp_mode == "expert":
+                caps = [
+                    name for name, flag in (
+                        ("CUDA", hw_profile.get("has_cuda")),
+                        ("ROCm", hw_profile.get("has_rocm")),
+                        ("Vulkan", hw_profile.get("has_vulkan")),
+                        ("SYCL", hw_profile.get("has_sycl")),
+                        ("Metal", hw_profile.get("has_metal")),
+                    ) if flag
+                ]
+                rss = _get_llama_server_total_rss_mib()
+                rss_part = f" | llama-server RSS: {rss:.0f} MiB" if rss > 0 else ""
+                print(f"  Telemetry: Accel=[{', '.join(caps) or 'CPU'}]{rss_part} | Staging: {get_download_staging_dir()}")
+                all_gpus = hw_profile.get("all_gpus") or []
+                if len(all_gpus) > 1:
+                    gpu_list_str = "; ".join(f"{g['name']} ({'Unified' if g.get('is_unified') else str(g.get('vram_gb', 0)) + ' GiB'})" for g in all_gpus)
+                    print(f"  All GPUs : {gpu_list_str}")
+            print("-" * 80)
+            print(f"  {ui_bold('1)')} Quick Setup / Install AI Stack          {ui_dim('(OpenCode, Oppi & DeepSeek — GUI + CLI)')}")
+            print(f"  {ui_bold('2)')} Check for Updates / Add a Harness       {ui_dim('(Update or add any GUI/CLI harness/engine)')}")
+            print(f"  {ui_bold('3)')} Download More AI Models                 {ui_dim('(Free local models matched to your PC)')}")
+            print(f"  {ui_bold('4)')} Clean Up Duplicates & Free Disk Space   {ui_dim('(Remove duplicate installs/temp files)')}")
+            print(f"  {ui_bold('5)')} Refresh & Sync Models with Harnesses    {ui_dim('(Sync OpenCode, Oppi & DeepSeek configs)')}")
+            print(f"  {ui_bold('6)')} Start / Stop Engines & Free Memory      {ui_dim('(Switch engines, unload RAM/VRAM now)')}")
+            if is_linux_amd_unified:
+                ttm_opt_desc = f"(Up to {target_gib_hint} GiB TTM + 4 GiB pool cap)"
+                print(f"  {ui_bold('7)')} PC Hardware & AMD Unified Memory        {ui_dim(ttm_opt_desc)}")
+            else:
+                accel_opt_desc = f"({hw_profile['accel_backend']} acceleration & defaults)"
+                print(f"  {ui_bold('7)')} PC Hardware Info & Auto-Tuning          {ui_dim(accel_opt_desc)}")
+            print(f"  {ui_bold('8)')} Fix Connection Issues (Auto-Repair)     {ui_dim('(One-click test & fix for all harnesses)')}")
+            print(f"  {ui_bold('9)')} Uninstall / Remove AI Stack             {ui_dim('(Remove everything or specific items)')}")
+            if exp_mode == "expert":
+                print(f"  {ui_bold('d)')} Export Diagnostics Report (JSON)        {ui_dim('(Sanitized snapshot for troubleshooting)')}")
+            print(f"  {ui_bold('m)')} Switch View (Beginner/Standard/Expert)  {ui_dim(f'(Current: {exp_mode})')}")
+            print(f"  {ui_bold('h)')} Beginner’s Guide & Plain-English Help   {ui_dim('(New to local AI? Start here!)')}")
+            print(f"  {ui_bold('0)')} Exit")
         print("=" * 80)
 
+        prompt_hint = "[1-9, m, h, d, 0]" if exp_mode == "expert" else "[1-9, m, h, 0]"
         try:
-            ch = input("  Choose an option [1-9, h, 0]: ").strip().lower()
+            ch = input(f"  Choose an option {prompt_hint}: ").strip().lower()
         except (KeyboardInterrupt, EOFError):
             print("\n  Goodbye!")
             break
@@ -8000,8 +8904,18 @@ def main(argv: Optional[List[str]] = None) -> None:
                 break
             elif ch in ("h", "?", "help"):
                 menu_beginners_guide(sys_info, ram_gb, hw_profile)
+            elif ch in ("m", "mode"):
+                menu_switch_experience_mode(state)
+            elif ch == "d":
+                out_p = export_diagnostics_report(sys_info, ram_gb, gpu_vendor, hw_profile, hw_rec, installs, state)
+                print(f"\n  {ui_green('[OK]')} Sanitized diagnostics report exported to:\n       {out_p}")
+                input("  Press Enter to continue...")
             elif ch == "1":
-                menu_install_stack(sys_info, ram_gb, gpu_vendor, state, hw_profile=hw_profile, cli_harnesses=cli_harnesses, cli_ui=cli_ui)
+                menu_install_stack(
+                    sys_info, ram_gb, gpu_vendor, state, hw_profile=hw_profile,
+                    cli_harnesses=cli_harnesses, cli_ui=cli_ui,
+                    cli_backend=cli_backend, cli_ctx=cli_ctx, cli_kv=cli_kv, no_models=args.no_models,
+                )
                 hw_changed = False
             elif ch == "2":
                 menu_update_stack(sys_info, gpu_vendor, state, hw_profile=hw_profile)
@@ -8047,7 +8961,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             elif ch == "9":
                 menu_uninstall_stack(sys_info, gpu_vendor, state, hw_profile=hw_profile)
             else:
-                print("  Please enter a number from 0–9 (or 'h' for the Beginner's Guide).")
+                print("  Please enter a number from 0–9 (or 'm' to switch view, 'h' for the Beginner's Guide).")
         except KeyboardInterrupt:
             print("\n  Action cancelled — returning to main menu.")
         except Exception as exc:

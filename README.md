@@ -5,11 +5,20 @@ Set up your own **free, 100% private AI coding assistant** directly on your comp
 Works automatically on **Windows, macOS, and Linux** across **NVIDIA, AMD, Apple Silicon (M1–M4), Intel, and CPU-only** PCs.
 
 - **3 Coding Harnesses (Both GUI + CLI), 1 Shared Model Store:** Choose **OpenCode** (OpenCode Desktop + CLI), **Oppi** (`pi-gui` Desktop + `pi` CLI + HF Oppi), and/or **DeepSeek Harness** (DeepSeek Desktop GUI / Web UI + `dsh` CLI) — install one, two, or all three together on the exact same local Ollama & `llama.cpp` engines.
-- **1-Click Express Setup:** Automatically detects your PC's graphics card, memory, and operating system, then installs and tunes everything safely for you.
-- **Zero Technical Jargon Required:** Double-click a launcher (`Start-AI-Stack-Manager.bat` on Windows, `Start-AI-Stack-Manager.command` on Mac, or `./start-ai-stack-manager.sh` on Linux) and press **1 -> Enter**.
-- **Automatic Memory Cleanup:** Automatically frees your GPU/RAM seconds after you close OpenCode, Oppi (`pi` / `pi-gui`), or DeepSeek Harness (`dsh` / Desktop) so your computer stays fast for games, browsing, and work.
-- **No Wasted Disk Space:** Shares AI model files once between engines and harnesses without duplicating gigabytes of data.
+- **Tailored for Every Expertise Level:** Press **`m`** anytime (or pass `--mode beginner|standard|expert`) to switch between a calm **Beginner** dashboard, a balanced **Standard (Developer)** dashboard, and a full-telemetry **Expert** dashboard — plus full unattended CLI/CI automation (`--yes`, `--dry-run`, `--json`, `--export-report`).
+- **Built for Reliability:** Atomic config & state writes (no corruption on `Ctrl+C`/power loss), non-destructive provider merging (preserves your custom cloud providers like NVIDIA NIM / OpenAI / Anthropic in `opencode.json`, `~/.pi/agent/models.json`, and `~/.dsh/cordis.patch.yml`), automatic backup rotation (keeps 5 latest), automatic download retry & SHA256 verification when published, atomic rollback on `llama.cpp` updates, persistent on-disk staging (never hits Linux `/tmp` RAM-disk limits), Zip-Slip-safe archive extraction, and `--no-remote-installers` supply-chain opt-out.
+- **Automatic Memory Cleanup:** Automatically frees your GPU/RAM seconds after you close OpenCode, Oppi (`pi` / `pi-gui`), or DeepSeek Harness (`dsh` / Desktop) across Linux, macOS, and Windows (including Node/Electron-wrapped CLIs).
 - **Zero Python Dependencies:** Single-file Python 3.8+ standard-library tool — nothing extra to `pip install`.
+
+---
+
+## Choose Your Track
+
+| Who You Are | Recommended Path |
+| :--- | :--- |
+| **New to Local AI (Beginner)** | Double-click your OS launcher below -> press **`1`** -> press **Enter** for **1-Click Express Setup**. Press **`m`** -> **`1`** for the simplified Beginner dashboard or **`h`** for the plain-English glossary. |
+| **Software Developer (Standard)** | Run `--express --harnesses all --ui both` to wire OpenCode, Oppi, and DeepSeek Harness side by side, then use `--status`, `--sync`, `--unload`, `--update`, and `--doctor` from your terminal. |
+| **Power User / Sysadmin / CI (Expert)** | Use `--mode expert` for live binary paths, multi-GPU inventory, and RSS telemetry; use `--express --yes --dry-run --backend both --ctx 65536 --kv q8_0 --json` for reproducible scripting; export sanitized snapshots via `--export-report`. |
 
 ---
 
@@ -68,19 +77,32 @@ cd Install-AI-Stack
 
 ---
 
-## Quick CLI Shortcuts
+## Quick CLI Shortcuts & Automation
 
-You can also pass simple flags directly to `ai_stack_manager.py`:
+Pass flags directly to `ai_stack_manager.py` for quick everyday actions or fully unattended scripts:
 
 ```bash
+# Interactive & Beginner Modes
+python3 ai_stack_manager.py --mode beginner                                # Launch calm, simplified Beginner dashboard
+python3 ai_stack_manager.py --mode expert                                  # Launch full-telemetry Expert dashboard
 python3 ai_stack_manager.py --express                                      # Jump straight into 1-Click Express Setup
 python3 ai_stack_manager.py --express --harnesses all --ui both            # Express setup with OpenCode + Oppi + DeepSeek (GUI + CLI)
-python3 ai_stack_manager.py --express --harnesses opencode,oppi --ui gui   # Express setup with Desktop GUIs for OpenCode + Oppi
-python3 ai_stack_manager.py --status                                       # Show plain-English PC & AI stack status
+
+# Everyday Developer Commands
+python3 ai_stack_manager.py --status                                       # Plain-English hardware & AI stack status
+python3 ai_stack_manager.py --status --json                                # Machine-readable JSON status snapshot
+python3 ai_stack_manager.py --sync                                         # Re-link shared models & resync all harness configs
+python3 ai_stack_manager.py --unload                                       # Free all models from GPU/RAM (servers stay up)
+python3 ai_stack_manager.py --update --yes                                 # Update all installed components in-place
 python3 ai_stack_manager.py --doctor                                       # Run automatic connection check & repair
-python3 ai_stack_manager.py --start                                        # Start AI engines
-python3 ai_stack_manager.py --stop                                         # Stop AI engines to free memory
-python3 ai_stack_manager.py --help                                         # Show all CLI flags
+python3 ai_stack_manager.py --start                                        # Start configured AI engines
+python3 ai_stack_manager.py --stop                                         # Stop running AI engines
+
+# Power User / Unattended CI & Diagnostics
+python3 ai_stack_manager.py --express --dry-run --harnesses all --json     # Preview full hardware plan as JSON (no changes)
+python3 ai_stack_manager.py --express --yes --harnesses opencode,oppi --backend both --ctx 65536 --kv q8_0 --no-models
+python3 ai_stack_manager.py --express --no-remote-installers                 # Block remote curl|sh scripts (package managers/archives only)
+python3 ai_stack_manager.py --export-report                                # Save sanitized JSON diagnostics snapshot
 ```
 
 ---
@@ -112,6 +134,8 @@ When launched, the dashboard shows your PC's rating, detected hardware, free dis
 | **7** | **PC Hardware Info & Auto-Tuning** *(all PCs)* | Shows all detected GPUs, VRAM/unified memory, active accelerator (`CUDA`/`ROCm`/`Vulkan`/`Metal`/`SYCL`/`CPU`), driver warnings, and lets you re-apply hardware-recommended settings in one click. On Linux AMD unified APUs, also manages dynamic `ttm.pages_limit` + `4 GiB` pool cap & live drain; on NVIDIA shows `nvidia-smi` telemetry; on Apple Silicon shows Metal wired memory guidance. |
 | **8** | **Fix Connection Issues (Auto-Repair)** | Automatically diagnoses and repairs `ECONNREFUSED`, cleans incompatible monolithic multimodal links, fixes permissions, resyncs all harness configs, runs live smoke tests, offers hardware-safe recovery, and verifies Auto-Unload. |
 | **9** | **Uninstall / Remove AI Stack** | Full wipe (`REMOVE ALL` confirmation, including all harnesses, engines, models, and optional AMD TTM revert), selective component removal checklist, or individual model deletion. |
+| **m** | **Switch View (Beginner / Standard / Expert)** | Switch anytime between the calm **Beginner** dashboard, balanced **Standard** developer view, and full-telemetry **Expert** view (persisted automatically). |
+| **d** | **Export Diagnostics Report (JSON)** *(Expert view)* | Saves a sanitized JSON snapshot of detected hardware, component paths, live server health, and config presence (zero secrets) for debugging or support. |
 | **h** | **Beginner’s Guide & Plain-English Help** | Built-in plain-English glossary explaining OpenCode, Oppi, DeepSeek Harness, Ollama, `llama.cpp`, models, context length, and Auto-Unload. |
 | **0** | **Exit** | Exits the manager cleanly (`Ctrl+C` also cancels/exits safely without tracebacks). |
 

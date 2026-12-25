@@ -33,6 +33,15 @@ if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import sys; assert sys.
   fi
 fi
 
+if [ ! -f "$SCRIPT_DIR/ai_stack_manager.py" ]; then
+  echo "  [ERROR] ai_stack_manager.py was not found next to this launcher."
+  echo "  Please download and unzip the full Install-AI-Stack folder from GitHub:"
+  echo "    https://github.com/weronedatabase-tech/Install-AI-Stack"
+  echo ""
+  read -r -p "  Press Enter to close..."
+  exit 1
+fi
+
 python3 "$SCRIPT_DIR/ai_stack_manager.py" "$@"
 rc=$?
 if [ "$rc" -ne 0 ]; then

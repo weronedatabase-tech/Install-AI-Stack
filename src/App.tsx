@@ -25,6 +25,8 @@ type OsKey = 'windows' | 'macos' | 'linux';
 type GpuKey = 'nvidia' | 'amd_dgpu' | 'amd_apu' | 'apple_silicon' | 'intel_arc' | 'cpu';
 type HarnessKey = 'opencode' | 'oppi' | 'deepseek';
 type UiMode = 'both' | 'gui' | 'cli';
+type ExpertiseKey = 'beginner' | 'developer' | 'expert';
+type BackendKey = 'both' | 'ollama' | 'llamacpp';
 
 interface HarnessOption {
   id: HarnessKey;
@@ -288,6 +290,11 @@ export default function App() {
     'deepseek',
   ]);
   const [uiMode, setUiMode] = useState<UiMode>('both');
+  const [expertise, setExpertise] = useState<ExpertiseKey>('beginner');
+  const [backendChoice, setBackendChoice] = useState<BackendKey>('both');
+  const [unattendedYes, setUnattendedYes] = useState<boolean>(true);
+  const [dryRunPreview, setDryRunPreview] = useState<boolean>(false);
+  const [skipModels, setSkipModels] = useState<boolean>(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
 
@@ -307,12 +314,23 @@ export default function App() {
   };
 
   const harnessesFlag = useMemo(() => {
-    const hPart =
+    const parts: string[] = [];
+    parts.push(
       selectedHarnesses.length === HARNESS_OPTIONS.length
         ? '--harnesses all'
-        : `--harnesses ${selectedHarnesses.join(',')}`;
-    return `${hPart} --ui ${uiMode}`;
-  }, [selectedHarnesses, uiMode]);
+        : `--harnesses ${selectedHarnesses.join(',')}`
+    );
+    parts.push(`--ui ${uiMode}`);
+    if (expertise === 'beginner') {
+      parts.push('--mode beginner');
+    } else if (expertise === 'expert') {
+      parts.push(`--backend ${backendChoice}`);
+      if (unattendedYes) parts.push('--yes');
+      if (dryRunPreview) parts.push('--dry-run --json');
+      if (skipModels) parts.push('--no-models');
+    }
+    return parts.join(' ');
+  }, [selectedHarnesses, uiMode, expertise, backendChoice, unattendedYes, dryRunPreview, skipModels]);
 
   const activeHarnessObjects = useMemo(
     () => HARNESS_OPTIONS.filter((h) => selectedHarnesses.includes(h.id)),
@@ -531,33 +549,101 @@ export default function App() {
             <div>
               <h2 className="text-xl font-bold text-white">Get Started in 3 Easy Steps</h2>
               <p className="mt-1 text-sm text-zinc-400">
-                Choose your operating system below — your 1-line command includes your selected
-                harness(es) automatically.
+                Pick your experience level and OS — tailored for beginners, developers, and power users alike.
               </p>
             </div>
-            <div className="inline-flex rounded-xl border border-zinc-800 bg-zinc-950 p-1">
-              {(
-                [
-                  ['windows', 'Windows'],
-                  ['macos', 'macOS'],
-                  ['linux', 'Linux'],
-                ] as [OsKey, string][]
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setOs(key)}
-                  className={`rounded-lg px-3.5 py-1.5 text-sm font-medium transition ${
-                    os === key
-                      ? 'bg-emerald-500 text-zinc-950 shadow'
-                      : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-xl border border-zinc-800 bg-zinc-950 p-1">
+                {(
+                  [
+                    ['beginner', 'Beginner'],
+                    ['developer', 'Developer'],
+                    ['expert', 'Power User'],
+                  ] as [ExpertiseKey, string][]
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setExpertise(key)}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                      expertise === key
+                        ? 'bg-sky-500 text-zinc-950 shadow'
+                        : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="inline-flex rounded-xl border border-zinc-800 bg-zinc-950 p-1">
+                {(
+                  [
+                    ['windows', 'Windows'],
+                    ['macos', 'macOS'],
+                    ['linux', 'Linux'],
+                  ] as [OsKey, string][]
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setOs(key)}
+                    className={`rounded-lg px-3.5 py-1.5 text-sm font-medium transition ${
+                      os === key
+                        ? 'bg-emerald-500 text-zinc-950 shadow'
+                        : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
+
+          {expertise === 'expert' && (
+            <div className="mt-4 flex flex-wrap items-center gap-4 rounded-2xl border border-sky-500/30 bg-sky-950/20 px-4 py-3 text-xs text-zinc-200">
+              <span className="font-semibold text-sky-300">Automation Flags:</span>
+              <label className="inline-flex items-center gap-1.5">
+                <span className="text-zinc-400">Backend:</span>
+                <select
+                  value={backendChoice}
+                  onChange={(e) => setBackendChoice(e.target.value as BackendKey)}
+                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-white"
+                >
+                  <option value="both">both (Ollama + llama.cpp)</option>
+                  <option value="ollama">ollama</option>
+                  <option value="llamacpp">llamacpp</option>
+                </select>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={unattendedYes}
+                  onChange={(e) => setUnattendedYes(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <span>Unattended (--yes)</span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={dryRunPreview}
+                  onChange={(e) => setDryRunPreview(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <span>Dry-Run JSON (--dry-run --json)</span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={skipModels}
+                  onChange={(e) => setSkipModels(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <span>Skip Starter Models (--no-models)</span>
+              </label>
+            </div>
+          )}
 
           <div className="mt-6 grid gap-4 md:grid-cols-2">
             {/* Option A: Double-click */}
